@@ -1,0 +1,13 @@
+{
+  "name": "kagazsaathi",
+  "version": "0.1.0",
+  "description": "Voice-first document explainer & action tracker powered by Sarvam AI",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node --env-file=.env server.mjs"
+  },
+  "engines": {
+    "node": ">=20.6.0"
+  }
+}
