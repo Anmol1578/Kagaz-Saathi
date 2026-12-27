@@ -112,12 +112,18 @@ export function findDuplicateBill(
   candidate: Bill,
 ): Bill | undefined {
   const cMerchant = candidate.merchant.trim().toLowerCase();
+  // Never falsely block quick voice entries or self-entered daily items with the same amount
+  if (cMerchant === "voice entry" || cMerchant === "self entered") {
+    return undefined;
+  }
+  const cItem = candidate.item.trim().toLowerCase();
   const cAmount = Number(candidate.amount);
   const cDue = candidate.dueDate ?? null;
 
   return bills.find(
     (b) =>
       b.merchant.trim().toLowerCase() === cMerchant &&
+      b.item.trim().toLowerCase() === cItem &&
       Number(b.amount) === cAmount &&
       (b.dueDate ?? null) === cDue,
   );

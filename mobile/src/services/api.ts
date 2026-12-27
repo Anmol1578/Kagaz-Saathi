@@ -105,11 +105,17 @@ export async function analyzeBillFile(
 export async function fetchExpenseSummary(
   bills: Bill[],
   targetLanguage: SupportedLanguage,
+  options?: { variantIndex?: number; previousSummary?: string },
 ): Promise<ExpenseSummaryResponse> {
   const response = await fetch(`${API_BASE_URL}/api/expense-summary`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ bills, targetLanguage }),
+    body: JSON.stringify({
+      bills,
+      targetLanguage,
+      variantIndex: options?.variantIndex,
+      previousSummary: options?.previousSummary,
+    }),
   });
 
   if (!response.ok) {
@@ -143,4 +149,52 @@ export async function fetchBackendHealth(): Promise<{
     throw new Error(`Health check failed (${response.status})`);
   }
   return (await response.json()) as { status: string; cachedClips: number };
+}
+
+export async function askAboutBills(
+  question: string,
+  bills: Bill[],
+  targetLanguage: SupportedLanguage,
+): Promise<{ answer: string; usedFallback?: boolean }> {
+  const response = await fetch(`${API_BASE_URL}/api/ask`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, bills, targetLanguage }),
+  });
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  return (await response.json()) as { answer: string; usedFallback?: boolean };
+}
+
+export async function parseVoiceExpense(
+  transcript: string,
+  targetLanguage: SupportedLanguage,
+): Promise<{
+  bills: Bill[];
+  spokenConfirmation: string;
+  usedFallback?: boolean;
+}> {
+  const response = await fetch(`${API_BASE_URL}/api/voice-expense`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ transcript, targetLanguage }),
+  });
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  const data = (await response.json()) as {
+    bills: Array<Omit<Bill, "addedAt">>;
+    spokenConfirmation: string;
+    usedFallback?: boolean;
+  };
+  const now = new Date().toISOString();
+  return {
+    bills: data.bills.map((b) => ({
+      ...b,
+      addedAt: now,
+    })),
+    spokenConfirmation: data.spokenConfirmation,
+    usedFallback: data.usedFallback,
+  };
 }

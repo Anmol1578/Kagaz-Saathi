@@ -63,3 +63,27 @@ export interface ExpenseSummaryResponse {
   summaryText: string;
   translationFallback?: boolean;
 }
+
+export interface AskBillsRequest {
+  question: string;
+  bills: Bill[];
+  targetLanguage?: SupportedLanguage;
+}
+
+export interface AskBillsResponse {
+  answer: string;
+  usedFallback: boolean;
+  translationFallback?: boolean;
+}
+
+export interface VoiceExpenseRequest {
+  transcript: string;
+  targetLanguage?: SupportedLanguage;
+}
+
+export interface VoiceExpenseResponse {
+  bills: Bill[];
+  spokenConfirmation: string;
+  usedFallback: boolean;
+  translationFallback?: boolean;
+}

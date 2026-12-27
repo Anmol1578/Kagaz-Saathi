@@ -35,9 +35,9 @@ export interface LanguageOption {
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: "hi-IN", shortCode: "HI", label: "Hindi", speaker: "aparna_hi_customer" },
-  { code: "ta-IN", shortCode: "TA", label: "Tamil", speaker: "anushka" },
-  { code: "te-IN", shortCode: "TE", label: "Telugu", speaker: "anushka" },
-  { code: "bn-IN", shortCode: "BN", label: "Bengali", speaker: "anushka" },
+  { code: "ta-IN", shortCode: "TA", label: "Tamil", speaker: "aparna_hi_customer" },
+  { code: "te-IN", shortCode: "TE", label: "Telugu", speaker: "aparna_hi_customer" },
+  { code: "bn-IN", shortCode: "BN", label: "Bengali", speaker: "aparna_hi_customer" },
   { code: "mr-IN", shortCode: "MR", label: "Marathi", speaker: "aparna_hi_customer" },
 ];
 

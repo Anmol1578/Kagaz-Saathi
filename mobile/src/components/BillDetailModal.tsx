@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 import { COLORS, FONTS } from "../constants/theme";
+import { AudioWaveform } from "./AudioWaveform";
 import { getSpeakUrl } from "../services/api";
 import { playSpeechFromUrl, stopSpeech } from "../services/audio";
 import {
@@ -359,8 +360,20 @@ export function BillDetailModal({
                 <Text style={styles.modelTag}>bulbul:v4-flash</Text>
               </View>
 
-              <View style={styles.quoteStrip}>
-                <Text style={styles.quoteText}>{bill.hindiLine}</Text>
+              <View style={styles.compareGrid}>
+                <View style={styles.compareCol}>
+                  <Text style={styles.compareLabel}>BEFORE · ENGLISH NOTICE</Text>
+                  <Text style={styles.compareTextBefore} numberOfLines={4}>
+                    {bill.extractedText ||
+                      `${bill.merchant} — ${bill.item} (${formatRupees(bill.amount)})${bill.dueDate ? `, due ${bill.dueDate}` : ""}${bill.latePenalty ? `. ${bill.latePenalty}` : "."}`}
+                  </Text>
+                </View>
+                <View style={[styles.compareCol, styles.compareColAfter]}>
+                  <Text style={styles.compareLabelAfter}>
+                    AFTER · {langOption.label.toUpperCase()}
+                  </Text>
+                  <Text style={styles.quoteText}>{bill.hindiLine}</Text>
+                </View>
               </View>
 
               <Pressable
@@ -378,11 +391,15 @@ export function BillDetailModal({
                   <ActivityIndicator color={COLORS.accentInk} size="small" />
                 ) : (
                   <>
-                    <Ionicons
-                      name={isPlaying ? "pause" : "play"}
-                      size={16}
-                      color={COLORS.accentInk}
-                    />
+                    {isPlaying ? (
+                      <AudioWaveform color={COLORS.accentInk} size={14} />
+                    ) : (
+                      <Ionicons
+                        name="play"
+                        size={16}
+                        color={COLORS.accentInk}
+                      />
+                    )}
                     <Text style={styles.playBtnText}>
                       {isPlaying ? "Stop playback" : "Play this bill"}
                     </Text>
@@ -733,5 +750,40 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: "600",
     fontFamily: FONTS.body,
+  },
+  compareGrid: {
+    gap: 10,
+  },
+  compareCol: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    gap: 4,
+  },
+  compareColAfter: {
+    backgroundColor: COLORS.surface,
+    borderColor: "rgba(109, 40, 73, 0.22)",
+  },
+  compareLabel: {
+    color: COLORS.muted,
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+    fontFamily: FONTS.body,
+  },
+  compareLabelAfter: {
+    color: COLORS.accent,
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+    fontFamily: FONTS.body,
+  },
+  compareTextBefore: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    lineHeight: 18,
+    fontFamily: FONTS.mono,
   },
 });

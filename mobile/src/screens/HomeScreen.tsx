@@ -13,6 +13,8 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { AudioWaveform } from "../components/AudioWaveform";
+import { BackgroundPattern } from "../components/BackgroundPattern";
 import { FaqSection } from "../components/FaqSection";
 import { ManualBillModal } from "../components/ManualBillModal";
 import { PipelineView } from "../components/PipelineView";
@@ -23,9 +25,11 @@ import {
   analyzeBillFile,
   analyzeBillText,
   analyzeSampleBill,
+  askAboutBills,
   fetchBackendHealth,
   fetchExpenseSummary,
   getSpeakUrl,
+  parseVoiceExpense,
 } from "../services/api";
 import { playSpeechFromUrl, stopSpeech } from "../services/audio";
 import {
@@ -46,7 +50,7 @@ import {
   type SupportedLanguage,
 } from "../types/bill";
 
-type SectionKey = "overview" | "ledger" | "reminders" | "pipeline";
+type SectionKey = "overview" | "ledger" | "reminders" | "pipeline" | "faq";
 
 interface HomeScreenProps {
   bills: Bill[];
@@ -73,9 +77,9 @@ interface HomeScreenProps {
 }
 
 const LOADING_STEPS = [
-  "Reading document",
-  "Extracting details",
-  "Preparing voice",
+  "1. Reading document (Vision OCR)",
+  "2. Extracting amounts (Sarvam 105B)",
+  "3. Preparing voice (Bulbul v4-Flash)",
 ];
 
 const LEDGER_TEMPLATES: Array<{
@@ -199,6 +203,7 @@ export function HomeScreen({
     ledger: 0,
     reminders: 0,
     pipeline: 0,
+    faq: 0,
   });
   const [langMenuOpen, setLangMenuOpen] = useState(false);
 
@@ -223,8 +228,22 @@ export function HomeScreen({
   const [summaryTranscript, setSummaryTranscript] = useState<string | null>(
     null,
   );
+  const summaryVariantRef = useRef(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
+
+  const [askQuery, setAskQuery] = useState("");
+  const [askAnswer, setAskAnswer] = useState<string | null>(null);
+  const [askLoading, setAskLoading] = useState(false);
+  const [loadingSampleMonth, setLoadingSampleMonth] = useState(false);
+
+  const [showVoicePanel, setShowVoicePanel] = useState(false);
+  const [isListeningVoice, setIsListeningVoice] = useState(false);
+  const [voiceTranscript, setVoiceTranscript] = useState("");
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  const [voiceStatusMsg, setVoiceStatusMsg] = useState<string | null>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<
@@ -402,7 +421,12 @@ export function HomeScreen({
 
   function handleScroll(y: number) {
     const threshold = y + 180;
-    if (sectionOffsets.pipeline > 0 && threshold >= sectionOffsets.pipeline) {
+    if (sectionOffsets.faq > 0 && threshold >= sectionOffsets.faq) {
+      setActiveTab("faq");
+    } else if (
+      sectionOffsets.pipeline > 0 &&
+      threshold >= sectionOffsets.pipeline
+    ) {
       setActiveTab("pipeline");
     } else if (
       sectionOffsets.reminders > 0 &&
@@ -539,6 +563,254 @@ export function HomeScreen({
     setSummaryTranscript(null);
   }
 
+  async function handleLoadSampleMonth() {
+    if (loadingSampleMonth) return;
+    setLoadingSampleMonth(true);
+    try {
+      const sampleIds = ["tpl-elec", "tpl-grocery", "tpl-pharmacy"];
+      for (const sid of sampleIds) {
+        const tpl = LEDGER_TEMPLATES.find((t) => t.id === sid);
+        if (!tpl) continue;
+        const already = bills.some(
+          (b) => b.merchant === tpl.merchant && b.amount === tpl.amount,
+        );
+        if (already) continue;
+        await onAddBill({
+          id: `${tpl.id}-${Date.now().toString().slice(-4)}`,
+          merchant: tpl.merchant,
+          item: tpl.item,
+          category: tpl.category,
+          billType: tpl.billType,
+          amount: tpl.amount,
+          previousArrears: tpl.id === "tpl-elec" ? 1200 : null,
+          currentCharges: tpl.id === "tpl-elec" ? 3000 : tpl.amount,
+          dueDate: tpl.dueDate,
+          latePenalty: tpl.latePenalty,
+          hindiLine: tpl.hindiLine,
+          targetLanguage: selectedLanguage,
+          pipelineMode: "fallback",
+          addedAt: new Date().toISOString(),
+        });
+      }
+      setSummaryTranscript(null);
+    } finally {
+      setLoadingSampleMonth(false);
+    }
+  }
+
+  async function handleAskBills() {
+    const q = askQuery.trim();
+    if (!q || askLoading) return;
+    setAskLoading(true);
+    setVoiceError(null);
+    try {
+      const res = await askAboutBills(q, bills, selectedLanguage);
+      setAskAnswer(res.answer);
+      const url = getSpeakUrl(
+        res.answer,
+        selectedLanguage,
+        activeLangOption.speaker,
+        playbackPace,
+      );
+      setVoiceState("playing");
+      await playSpeechFromUrl(url, () => setVoiceState("idle"));
+    } catch (err) {
+      setVoiceError(
+        err instanceof Error ? err.message : "Could not answer right now.",
+      );
+    } finally {
+      setAskLoading(false);
+    }
+  }
+
+  function stopVoiceListening() {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // Ignore stop error
+    }
+    recognitionRef.current = null;
+    setIsListeningVoice(false);
+  }
+
+  function startVoiceListening() {
+    setVoiceStatusMsg(null);
+    setError(null);
+    if (Platform.OS !== "web" || typeof window === "undefined") {
+      setVoiceStatusMsg(
+        "Type or dictate with your phone keyboard mic below, then tap Add to ledger.",
+      );
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+
+    const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechCtor) {
+      setVoiceStatusMsg(
+        "Live mic isn't supported in this browser — type your expense below and tap Add to ledger.",
+      );
+      return;
+    }
+
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = selectedLanguage;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      const scheduleAutoStop = (ms: number) => {
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = setTimeout(() => {
+          stopVoiceListening();
+        }, ms);
+      };
+
+      recognition.onresult = (event) => {
+        const parts: string[] = [];
+        for (let i = 0; i < event.results.length; i += 1) {
+          const piece = event.results[i][0]?.transcript?.trim();
+          if (piece) parts.push(piece);
+        }
+        setVoiceTranscript(parts.join(" ").trim());
+        // Give 4.5s of breathing room after the last spoken word before auto-stopping
+        scheduleAutoStop(4500);
+      };
+      recognition.onerror = (event) => {
+        if (event.error === "aborted") return;
+        stopVoiceListening();
+        setVoiceStatusMsg(
+          event.error === "not-allowed"
+            ? "Microphone permission denied. Allow mic access or type below."
+            : event.error === "no-speech"
+              ? "No speech heard. Tap Speak again or type your expense below."
+              : "Could not hear clearly. Try again or edit the text below.",
+        );
+      };
+      recognition.onend = () => {
+        if (silenceTimerRef.current) {
+          clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
+        setIsListeningVoice(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = recognition;
+      setIsListeningVoice(true);
+      recognition.start();
+      // Give up to 10s to start speaking
+      scheduleAutoStop(10000);
+    } catch {
+      stopVoiceListening();
+      setVoiceStatusMsg("Could not start microphone. You can type below.");
+    }
+  }
+
+  async function handleAddVoiceExpense() {
+    const clean = voiceTranscript.trim();
+    if (!clean || voiceSaving) return;
+    stopVoiceListening();
+    setVoiceSaving(true);
+    setVoiceStatusMsg(null);
+    setError(null);
+    try {
+      const result = await parseVoiceExpense(clean, selectedLanguage);
+      if (result.bills.length === 0) {
+        setVoiceStatusMsg(result.spokenConfirmation);
+        return;
+      }
+      for (const bill of result.bills) {
+        await onAddBill(bill);
+      }
+      setSummaryTranscript(null);
+      setVoiceStatusMsg(result.spokenConfirmation);
+      setVoiceTranscript("");
+
+      // Speak crisp confirmation via Bulbul v4-Flash
+      try {
+        const url = getSpeakUrl(
+          result.spokenConfirmation,
+          selectedLanguage,
+          activeLangOption.speaker,
+          playbackPace,
+        );
+        setVoiceState("playing");
+        await playSpeechFromUrl(url, () => setVoiceState("idle"));
+      } catch {
+        setVoiceState("idle");
+      }
+    } catch (err) {
+      setVoiceStatusMsg(
+        err instanceof Error ? err.message : "Could not add spoken expense.",
+      );
+    } finally {
+      setVoiceSaving(false);
+    }
+  }
+
+  function handleExportCsv() {
+    if (Platform.OS !== "web" || typeof document === "undefined") return;
+    const escapeCsv = (val: string | number | null | undefined) => {
+      const str = String(val ?? "");
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+    const header = [
+      "Item",
+      "Merchant",
+      "Category",
+      "Amount (INR)",
+      "Due Date",
+      "Late Penalty",
+      "Status",
+    ].join(",");
+    const rows = bills.map((b) =>
+      [
+        escapeCsv(b.item),
+        escapeCsv(b.merchant),
+        escapeCsv(b.customCategory || b.category),
+        b.amount,
+        escapeCsv(b.dueDate ?? ""),
+        escapeCsv(b.latePenalty ?? ""),
+        escapeCsv(b.paid ? "Paid" : "Pending"),
+      ].join(","),
+    );
+    const csvContent = [header, ...rows].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.setAttribute("download", "kagazsaathi-expenses.csv");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
   async function handleSpeakTotal() {
     setVoiceError(null);
     setPlayingBillId(null);
@@ -551,7 +823,12 @@ export function HomeScreen({
 
     setVoiceState("loading");
     try {
-      const summary = await fetchExpenseSummary(bills, selectedLanguage);
+      const nextVariant = summaryVariantRef.current;
+      summaryVariantRef.current += 1;
+      const summary = await fetchExpenseSummary(bills, selectedLanguage, {
+        variantIndex: nextVariant,
+        previousSummary: summaryTranscript ?? undefined,
+      });
       setSummaryTranscript(summary.summaryText);
 
       const url = getSpeakUrl(
@@ -661,10 +938,11 @@ export function HomeScreen({
             <View style={styles.headerNavTabs}>
               {(
                 [
-                  { key: "overview", label: "Overview" },
+                  { key: "overview", label: "Home" },
                   { key: "ledger", label: `Ledger (${bills.length})` },
                   { key: "reminders", label: `Reminders (${upcomingCount})` },
                   { key: "pipeline", label: "AI Pipeline" },
+                  { key: "faq", label: "FAQ" },
                 ] as const
               ).map((tab) => {
                 const active = activeTab === tab.key;
@@ -748,14 +1026,18 @@ export function HomeScreen({
       <ScrollView
         ref={scrollRef}
         style={styles.container}
-        contentContainerStyle={[
-          styles.canvas,
-          isDesktop && styles.canvasDesktop,
-        ]}
+        contentContainerStyle={styles.canvas}
         onScroll={(e) => handleScroll(e.nativeEvent.contentOffset.y)}
         scrollEventThrottle={100}
         showsVerticalScrollIndicator={false}
       >
+        <BackgroundPattern />
+        <View
+          style={[
+            styles.contentColumn,
+            isDesktop && styles.contentColumnDesktop,
+          ]}
+        >
         {/* PAGE 1: OVERVIEW */}
         <View
           style={styles.pageBand}
@@ -828,6 +1110,29 @@ export function HomeScreen({
             Every bill, notice, and expense — explained in your language with
             timely reminders.
           </Text>
+          {bills.length === 0 && (
+            <Pressable
+              disabled={loadingSampleMonth}
+              onPress={() => void handleLoadSampleMonth()}
+              style={({ pressed }) => [
+                styles.loadSampleMonthBtn,
+                pressed && styles.pressedOpacity,
+              ]}
+            >
+              {loadingSampleMonth ? (
+                <ActivityIndicator size="small" color={COLORS.accent} />
+              ) : (
+                <Ionicons
+                  name="sparkles-outline"
+                  size={13}
+                  color={COLORS.accent}
+                />
+              )}
+              <Text style={styles.loadSampleMonthText}>
+                Load sample month (3 bills)
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         {/* 4-Card KPI Summary Strip */}
@@ -852,12 +1157,19 @@ export function HomeScreen({
             </Text>
           </View>
 
-          <View style={styles.kpiCard}>
+          <View
+            style={[
+              styles.kpiCard,
+              avoidedFees > 0 && styles.kpiCardSaved,
+            ]}
+          >
             <Text style={styles.kpiLabel}>Late Fees Avoided</Text>
             <Text style={[styles.kpiValue, styles.kpiValueSage]}>
               ₹{avoidedFees.toLocaleString("en-IN")}
             </Text>
-            <Text style={styles.kpiMeta}>Save More Money</Text>
+            <Text style={styles.kpiMeta}>
+              {avoidedFees > 0 ? "Paid before due date" : "Save More Money"}
+            </Text>
           </View>
 
           <View style={styles.kpiCard}>
@@ -933,7 +1245,11 @@ export function HomeScreen({
               </Pressable>
 
               <Pressable
-                onPress={() => setShowPasteBox((prev) => !prev)}
+                onPress={() => {
+                  setShowPasteBox((prev) => !prev);
+                  setShowVoicePanel(false);
+                  stopVoiceListening();
+                }}
                 style={({ pressed }) => [
                   styles.subtleActionBtn,
                   showPasteBox && styles.subtleActionBtnActive,
@@ -996,6 +1312,122 @@ export function HomeScreen({
                   </Pressable>
                 ))}
               </View>
+            </View>
+
+            {/* Bottom Speak Expense Trigger */}
+            <View style={styles.bottomSpeakWrap}>
+              <View style={styles.bottomSpeakCenter}>
+                <Pressable
+                  onPress={() => {
+                    setShowVoicePanel((prev) => {
+                      const next = !prev;
+                      if (!next) stopVoiceListening();
+                      return next;
+                    });
+                    setShowPasteBox(false);
+                  }}
+                  accessibilityLabel="Speak a daily expense"
+                  style={({ pressed }) => [
+                    styles.bottomSpeakCircle,
+                    (showVoicePanel || isListeningVoice) &&
+                      styles.bottomSpeakCircleActive,
+                    pressed && styles.pressedOpacity,
+                  ]}
+                >
+                  {isListeningVoice ? (
+                    <AudioWaveform color={COLORS.accentInk} size={18} />
+                  ) : (
+                    <Ionicons
+                      name={showVoicePanel ? "close" : "mic"}
+                      size={24}
+                      color={COLORS.accentInk}
+                    />
+                  )}
+                </Pressable>
+                <Text style={styles.bottomSpeakText}>
+                  {showVoicePanel
+                    ? "Close voice entry"
+                    : "Speak daily expense"}
+                </Text>
+              </View>
+
+              {showVoicePanel && (
+                <View style={styles.voicePanel}>
+                  <View style={styles.voicePanelTop}>
+                    <Pressable
+                      onPress={() =>
+                        isListeningVoice
+                          ? stopVoiceListening()
+                          : startVoiceListening()
+                      }
+                      style={({ pressed }) => [
+                        styles.micBtn,
+                        isListeningVoice && styles.micBtnActive,
+                        pressed && styles.pressedOpacity,
+                      ]}
+                    >
+                      {isListeningVoice ? (
+                        <>
+                          <AudioWaveform color={COLORS.accentInk} size={13} />
+                          <Text style={styles.micBtnText}>
+                            Listening… Tap stop
+                          </Text>
+                        </>
+                      ) : (
+                        <>
+                          <Ionicons
+                            name="mic"
+                            size={15}
+                            color={COLORS.accentInk}
+                          />
+                          <Text style={styles.micBtnText}>
+                            Speak in {activeLangOption.label}
+                          </Text>
+                        </>
+                      )}
+                    </Pressable>
+                    <Text style={styles.voiceHintText}>
+                      Just say item &amp; price — e.g. &quot;Milk 36 ka, Biscuit 10 ka&quot;
+                    </Text>
+                  </View>
+
+                  <TextInput
+                    value={voiceTranscript}
+                    onChangeText={setVoiceTranscript}
+                    placeholder="Say or type item name and price (e.g. Milk 36 ka)..."
+                    placeholderTextColor={COLORS.muted}
+                    style={styles.voiceInput}
+                    onSubmitEditing={() => void handleAddVoiceExpense()}
+                  />
+
+                  <View style={styles.voiceFooterRow}>
+                    <Pressable
+                      disabled={voiceSaving || !voiceTranscript.trim()}
+                      onPress={() => void handleAddVoiceExpense()}
+                      style={[
+                        styles.analyzeTextBtn,
+                        (!voiceTranscript.trim() || voiceSaving) &&
+                          styles.disabledBtn,
+                      ]}
+                    >
+                      {voiceSaving ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={COLORS.accentInk}
+                        />
+                      ) : (
+                        <Text style={styles.analyzeTextLabel}>
+                          Add to ledger
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+
+                  {voiceStatusMsg && (
+                    <Text style={styles.voiceStatusText}>{voiceStatusMsg}</Text>
+                  )}
+                </View>
+              )}
             </View>
 
             {isBusy && (
@@ -1128,14 +1560,15 @@ export function HomeScreen({
                   </>
                 ) : (
                   <>
-                    {voiceState === "playing" && (
-                      <View style={styles.playingPulseDot} />
+                    {voiceState === "playing" ? (
+                      <AudioWaveform color={COLORS.accentInk} size={14} />
+                    ) : (
+                      <Ionicons
+                        name="play"
+                        size={15}
+                        color={COLORS.accentInk}
+                      />
                     )}
-                    <Ionicons
-                      name={voiceState === "playing" ? "pause" : "play"}
-                      size={15}
-                      color={COLORS.accentInk}
-                    />
                     <Text style={styles.listenBtnText}>
                       {voiceState === "playing"
                         ? "Stop voice"
@@ -1194,6 +1627,48 @@ export function HomeScreen({
                 {summaryTranscript ??
                   `Tap "Listen in ${activeLangOption.label}" to hear a natural spoken summary of your total spending, items, and merchants.`}
               </Text>
+            </View>
+
+            {/* Ask About My Bills Bar */}
+            <View style={styles.askWrap}>
+              <View style={styles.askInputRow}>
+                <Ionicons
+                  name="sparkles-outline"
+                  size={14}
+                  color={COLORS.accent}
+                />
+                <TextInput
+                  value={askQuery}
+                  onChangeText={setAskQuery}
+                  onSubmitEditing={() => void handleAskBills()}
+                  returnKeyType="send"
+                  placeholder="Ask: Which bill is due first?"
+                  placeholderTextColor={COLORS.muted}
+                  style={styles.askInput}
+                />
+                <Pressable
+                  disabled={askLoading || !askQuery.trim()}
+                  onPress={() => void handleAskBills()}
+                  accessibilityLabel="Ask about your bills"
+                  style={[
+                    styles.askSendBtn,
+                    (!askQuery.trim() || askLoading) && styles.disabledBtn,
+                  ]}
+                >
+                  {askLoading ? (
+                    <ActivityIndicator size="small" color={COLORS.accentInk} />
+                  ) : (
+                    <Ionicons
+                      name="arrow-up"
+                      size={14}
+                      color={COLORS.accentInk}
+                    />
+                  )}
+                </Pressable>
+              </View>
+              {askAnswer && (
+                <Text style={styles.askAnswerText}>{askAnswer}</Text>
+              )}
             </View>
 
             {voiceError && <Text style={styles.errorText}>{voiceError}</Text>}
@@ -1288,12 +1763,21 @@ export function HomeScreen({
                       {bill.latePenalty ? ` · ${bill.latePenalty}` : ""}
                     </Text>
                   </View>
-                  <Pressable
-                    onPress={() => scrollToSection("reminders")}
-                    style={styles.miniActionBtn}
-                  >
-                    <Text style={styles.miniActionText}>Remind</Text>
-                  </Pressable>
+                  <View style={styles.miniActionsRow}>
+                    <Pressable
+                      onPress={() => void onTogglePaid(bill.id)}
+                      accessibilityLabel={`Mark ${bill.merchant} paid`}
+                      style={styles.miniPaidBtn}
+                    >
+                      <Text style={styles.miniPaidText}>Mark paid</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => scrollToSection("reminders")}
+                      style={styles.miniActionBtn}
+                    >
+                      <Text style={styles.miniActionText}>Remind</Text>
+                    </Pressable>
+                  </View>
                 </View>
               ))
             )}
@@ -1487,19 +1971,34 @@ export function HomeScreen({
               </View>
 
               {Platform.OS === "web" && (
-                <Pressable
-                  onPress={() => void handleCopyReport()}
-                  style={styles.copySummaryBtn}
-                >
-                  <Ionicons
-                    name={copiedReport ? "checkmark" : "copy-outline"}
-                    size={13}
-                    color={COLORS.accent}
-                  />
-                  <Text style={styles.copySummaryText}>
-                    {copiedReport ? "Copied" : "Copy"}
-                  </Text>
-                </Pressable>
+                <>
+                  <Pressable
+                    onPress={() => void handleCopyReport()}
+                    style={styles.copySummaryBtn}
+                  >
+                    <Ionicons
+                      name={copiedReport ? "checkmark" : "copy-outline"}
+                      size={13}
+                      color={COLORS.accent}
+                    />
+                    <Text style={styles.copySummaryText}>
+                      {copiedReport ? "Copied" : "Copy"}
+                    </Text>
+                  </Pressable>
+                  {bills.length > 0 && (
+                    <Pressable
+                      onPress={handleExportCsv}
+                      style={styles.copySummaryBtn}
+                    >
+                      <Ionicons
+                        name="download-outline"
+                        size={13}
+                        color={COLORS.accent}
+                      />
+                      <Text style={styles.copySummaryText}>Export CSV</Text>
+                    </Pressable>
+                  )}
+                </>
               )}
 
               {hasPaid && (
@@ -1628,7 +2127,12 @@ export function HomeScreen({
                     onPress={() => onSelectBill(bill)}
                     style={({ pressed }) => [
                       styles.billCard,
-                      isDesktop && styles.billCardDesktop,
+                      isDesktop &&
+                        filteredBills.length > 1 &&
+                        styles.billCardDesktop,
+                      isDesktop &&
+                        filteredBills.length === 1 &&
+                        styles.billCardFull,
                       bill.paid && styles.billCardPaid,
                       pressed && styles.billCardPressed,
                     ]}
@@ -1757,7 +2261,11 @@ export function HomeScreen({
 
         {/* PAGE 3: SMART PAYMENT REMINDERS */}
         <View
-          style={[styles.tabSection, styles.sectionDivider]}
+          style={[
+            styles.tabSection,
+            styles.remindersDivider,
+            isDesktop && styles.remindersDividerDesktop,
+          ]}
           onLayout={(e) =>
             recordSectionLayout("reminders", e.nativeEvent.layout.y)
           }
@@ -1786,8 +2294,12 @@ export function HomeScreen({
         </View>
 
         {/* FAQ SECTION */}
-        <View style={[styles.tabSection, styles.sectionDivider]}>
+        <View
+          style={[styles.tabSection, styles.sectionDivider]}
+          onLayout={(e) => recordSectionLayout("faq", e.nativeEvent.layout.y)}
+        >
           <FaqSection />
+        </View>
         </View>
       </ScrollView>
 
@@ -1830,7 +2342,7 @@ export function HomeScreen({
           <View style={styles.floatingDock}>
             {(
               [
-                { key: "overview", label: "Overview", icon: "sparkles-outline" },
+                { key: "overview", label: "Home", icon: "home-outline" },
                 {
                   key: "ledger",
                   label: `Ledger (${bills.length})`,
@@ -1845,6 +2357,11 @@ export function HomeScreen({
                   key: "pipeline",
                   label: "AI Pipeline",
                   icon: "git-network-outline",
+                },
+                {
+                  key: "faq",
+                  label: "FAQ",
+                  icon: "help-circle-outline",
                 },
               ] as const
             ).map((tab) => {
@@ -1890,14 +2407,20 @@ const styles = StyleSheet.create({
   rootWebFullHeight: {
     minHeight: "100vh" as unknown as number,
   },
-  container: { flex: 1, backgroundColor: COLORS.bg },
+  container: { flex: 1, backgroundColor: "transparent", zIndex: 1 },
   canvas: {
+    position: "relative",
+    width: "100%",
+    flexGrow: 1,
+  },
+  contentColumn: {
     paddingHorizontal: 18,
     paddingTop: 14,
     paddingBottom: 120,
     gap: 16,
+    zIndex: 1,
   },
-  canvasDesktop: {
+  contentColumnDesktop: {
     paddingHorizontal: 36,
     paddingTop: 20,
     paddingBottom: 48,
@@ -1936,6 +2459,181 @@ const styles = StyleSheet.create({
     marginTop: 12,
     borderTopWidth: 1,
     borderTopColor: "#EAE5DC",
+  },
+  remindersDivider: {
+    paddingTop: 32,
+    marginTop: 48,
+    borderTopWidth: 1,
+    borderTopColor: "#E2D9DF",
+  },
+  remindersDividerDesktop: {
+    paddingTop: 48,
+    marginTop: 64,
+  },
+  loadSampleMonthBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 6,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  loadSampleMonthText: {
+    color: COLORS.accent,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  kpiCardSaved: {
+    backgroundColor: COLORS.sageBg,
+    borderColor: "rgba(42, 89, 62, 0.28)",
+  },
+  askWrap: {
+    gap: 6,
+  },
+  askInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingLeft: 12,
+    paddingRight: 6,
+    paddingVertical: 5,
+  },
+  askInput: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 13,
+    fontFamily: FONTS.body,
+    paddingVertical: 4,
+    borderWidth: 0,
+    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : {}),
+  },
+  askSendBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: COLORS.accent,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  askAnswerText: {
+    color: COLORS.accent,
+    fontSize: 12.5,
+    lineHeight: 18,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+    backgroundColor: COLORS.surface,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  miniPaidBtn: {
+    backgroundColor: COLORS.sageBg,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  miniPaidText: {
+    color: COLORS.sage,
+    fontSize: 11.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  voicePanel: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    gap: 10,
+  },
+  voicePanelTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  micBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  micBtnActive: {
+    backgroundColor: COLORS.sage,
+  },
+  micBtnText: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  voiceHintText: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontFamily: FONTS.body,
+    flexShrink: 1,
+  },
+  voiceInput: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontFamily: FONTS.body,
+    ...(Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : {}),
+  },
+  voiceFooterRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+  voiceStatusText: {
+    color: COLORS.sage,
+    fontSize: 12.5,
+    fontWeight: "600",
+    lineHeight: 18,
+    fontFamily: FONTS.body,
+  },
+  bottomSpeakWrap: {
+    marginTop: "auto",
+    paddingTop: 14,
+    gap: 10,
+  },
+  bottomSpeakCenter: {
+    alignItems: "center",
+    gap: 8,
+  },
+  bottomSpeakCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: COLORS.accent,
+    alignItems: "center",
+    justifyContent: "center",
+    ...SOFT_SHADOW,
+  },
+  bottomSpeakCircleActive: {
+    backgroundColor: COLORS.sage,
+  },
+  bottomSpeakText: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
   },
   footerShell: {
     height: 44,
@@ -2948,7 +3646,7 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     fontFamily: FONTS.body,
   },
-  cardsGrid: { gap: 12 },
+  cardsGrid: { gap: 12, paddingBottom: 16 },
   cardsGridDesktop: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -3001,6 +3699,7 @@ const styles = StyleSheet.create({
     ...SOFT_SHADOW,
   },
   billCardDesktop: { width: "49%" },
+  billCardFull: { width: "100%" },
   billCardPaid: { opacity: 0.65 },
   billCardPressed: { borderColor: COLORS.accent },
   iconBox: {

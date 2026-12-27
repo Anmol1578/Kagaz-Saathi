@@ -40,6 +40,14 @@ const FAQ_ITEMS = [
     q: "How do payment reminders help avoid late fees?",
     a: "In the Reminders section, every unpaid bill from your ledger lets you pick a custom date and time for a local notification—plus a 5-second test alert so you can verify it before your due date.",
   },
+  {
+    q: "Can I add daily expenses just by speaking?",
+    a: "Yes. Tap the circular mic button under Add or scan a bill, say your items in Hindi, Hinglish, or your regional language (for example, 'Milk 36 ka, Biscuit 10 ka' or '40 का नमकीन'), and KagazSaathi splits each item into your ledger and confirms politely by voice.",
+  },
+  {
+    q: "How does 'Ask About My Bills' work?",
+    a: "Inside the Total spent card, you can type any question in English, Hindi, or Hinglish—like 'Which bill is due first?' or 'konsa bill 10k se upper ka hai?'. Sarvam 105B checks your exact ledger figures and speaks the answer in your chosen language.",
+  },
 ];
 
 export function FaqSection() {

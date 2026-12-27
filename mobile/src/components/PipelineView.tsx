@@ -1,8 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import React, { useEffect, useState } from "react";
 import {
-  ActivityIndicator,
-  Pressable,
   StyleSheet,
   Text,
   View,
@@ -63,47 +61,25 @@ export function PipelineView({
     status: string;
     cachedClips: number;
   } | null>(null);
-  const [checking, setChecking] = useState(false);
-
-  async function checkHealth() {
-    setChecking(true);
-    try {
-      const res = await fetchBackendHealth();
-      setHealth(res);
-    } catch {
-      setHealth(null);
-    } finally {
-      setChecking(false);
-    }
-  }
 
   useEffect(() => {
-    void checkHealth();
+    void (async () => {
+      try {
+        const res = await fetchBackendHealth();
+        setHealth(res);
+      } catch {
+        setHealth(null);
+      }
+    })();
   }, []);
 
   return (
     <View style={styles.container}>
-      <View style={styles.headerRow}>
-        <View style={styles.headerBlock}>
-          <Text style={styles.title}>Sarvam AI Pipeline</Text>
-          <Text style={styles.subtitle}>
-            Four models working together to read, structure, translate, and speak your bills.
-          </Text>
-        </View>
-        <Pressable
-          disabled={checking}
-          onPress={() => void checkHealth()}
-          style={styles.refreshBtn}
-        >
-          {checking ? (
-            <ActivityIndicator size="small" color={COLORS.accent} />
-          ) : (
-            <>
-              <Ionicons name="refresh" size={14} color={COLORS.accent} />
-              <Text style={styles.refreshText}>Refresh</Text>
-            </>
-          )}
-        </Pressable>
+      <View style={styles.headerBlock}>
+        <Text style={styles.title}>Sarvam AI Pipeline</Text>
+        <Text style={styles.subtitle}>
+          Four models working together to read, structure, translate, and speak your bills.
+        </Text>
       </View>
 
       {/* Top 3 Telemetry Cards */}
@@ -156,12 +132,6 @@ export function PipelineView({
 
 const styles = StyleSheet.create({
   container: { gap: 12 },
-  headerRow: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: 12,
-  },
   headerBlock: { gap: 2 },
   title: {
     color: COLORS.ink,
@@ -174,23 +144,6 @@ const styles = StyleSheet.create({
     color: COLORS.muted,
     fontSize: 13.5,
     lineHeight: 19,
-    fontFamily: FONTS.body,
-  },
-  refreshBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.line,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 13,
-    paddingVertical: 7,
-  },
-  refreshText: {
-    color: COLORS.accent,
-    fontSize: 12.5,
-    fontWeight: "700",
     fontFamily: FONTS.body,
   },
 

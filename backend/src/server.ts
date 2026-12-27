@@ -8,19 +8,23 @@ import express, {
 import multer from "multer";
 import {
   analyzeBillWithSarvam105B,
-  buildExpenseSummary,
+  askAboutBillsWithSarvam105B,
+  buildDynamicExpenseSummaryWithSarvam,
   extractDocumentText,
   getSampleBill,
   isSampleId,
+  parseVoiceExpenseWithSarvam105B,
   streamSpeechWithBulbul,
   translateSummaryWithMayura,
 } from "./services/sarvam.js";
 import {
   SUPPORTED_LANGUAGES,
   type AnalyzeResponse,
+  type AskBillsResponse,
   type Bill,
   type ExpenseSummaryResponse,
   type SupportedLanguage,
+  type VoiceExpenseResponse,
 } from "./types.js";
 
 dotenv.config();
@@ -108,6 +112,8 @@ app.get("/", (_req: Request, res: Response) => {
       "GET /api/health",
       "POST /api/analyze",
       "POST /api/expense-summary",
+      "POST /api/ask",
+      "POST /api/voice-expense",
       "GET /api/speak",
     ],
     uiHint: "Start the Expo Web app with: cd mobile && npx expo start --web",
@@ -225,8 +231,20 @@ app.post("/api/expense-summary", async (req: Request, res: Response) => {
       ? (req.body.bills as Bill[])
       : [];
     const targetLanguage = normalizeLanguage(req.body?.targetLanguage);
+    const variantIndex = Number.isFinite(Number(req.body?.variantIndex))
+      ? Number(req.body.variantIndex)
+      : Math.floor(Math.random() * 4);
+    const previousSummary =
+      typeof req.body?.previousSummary === "string"
+        ? req.body.previousSummary
+        : undefined;
 
-    const { totalAmount, count, summaryText } = buildExpenseSummary(bills);
+    const { totalAmount, count, summaryText } =
+      await buildDynamicExpenseSummaryWithSarvam(
+        bills,
+        variantIndex,
+        previousSummary,
+      );
     const localized = await translateSummaryWithMayura(
       summaryText,
       targetLanguage,
@@ -245,6 +263,76 @@ app.post("/api/expense-summary", async (req: Request, res: Response) => {
       error instanceof Error
         ? error.message
         : "Failed to generate expense summary";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/ask", async (req: Request, res: Response) => {
+  try {
+    const question =
+      typeof req.body?.question === "string" ? req.body.question.trim() : "";
+    if (!question) {
+      res.status(400).json({ error: "Please enter a question about your bills." });
+      return;
+    }
+    const bills = Array.isArray(req.body?.bills)
+      ? (req.body.bills as Bill[])
+      : [];
+    const targetLanguage = normalizeLanguage(req.body?.targetLanguage);
+
+    const { answer, usedFallback } = await askAboutBillsWithSarvam105B(
+      question,
+      bills,
+    );
+    const localized = await translateSummaryWithMayura(answer, targetLanguage);
+
+    const payload: AskBillsResponse = {
+      answer: localized.text,
+      usedFallback,
+      translationFallback: localized.translationFallback,
+    };
+    res.json(payload);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to answer question";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/voice-expense", async (req: Request, res: Response) => {
+  try {
+    const transcript =
+      typeof req.body?.transcript === "string"
+        ? req.body.transcript.trim()
+        : "";
+    if (!transcript) {
+      res.status(400).json({
+        error: "Please speak or enter an expense (e.g. 'Milk 35 rs aur Chips 20').",
+      });
+      return;
+    }
+    const targetLanguage = normalizeLanguage(req.body?.targetLanguage);
+
+    const { bills, spokenConfirmation, usedFallback } =
+      await parseVoiceExpenseWithSarvam105B(transcript);
+    const localized = await translateSummaryWithMayura(
+      spokenConfirmation,
+      targetLanguage,
+    );
+
+    const payload: VoiceExpenseResponse = {
+      bills: bills.map((b) => ({
+        ...b,
+        targetLanguage,
+      })) as Bill[],
+      spokenConfirmation: localized.text,
+      usedFallback,
+      translationFallback: localized.translationFallback,
+    };
+    res.json(payload);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to parse voice expense";
     res.status(500).json({ error: message });
   }
 });
