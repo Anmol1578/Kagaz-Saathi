@@ -847,7 +847,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     const label = b.merchant?.trim() || b.item?.trim() || "bill";
     const itemName = b.item?.trim();
     const useBoth = itemName && itemName.toLowerCase() !== label.toLowerCase();
-    return `${useBoth ? `${label} (${itemName})` : label} ${getAmt(b).toLocaleString("en-IN")} rupaye`;
+    return `${useBoth ? `${label} (${itemName})` : label} ${getAmt(b).toLocaleString("en-IN")} rupees`;
   };
 
   const fullList = sortedDesc
@@ -857,21 +857,21 @@ export async function buildDynamicExpenseSummaryWithSarvam(
 
   const dueLine = soonest
     ? soonestFee > 0
-      ? `Sabse pehle ${soonest.merchant} ka bill ${soonestSpoken} tak bhar dein, warna ${soonestFee.toLocaleString("en-IN")} rupaye late fee lag sakti hai.`
+      ? `Sabse pehle ${soonest.merchant} ka bill ${soonestSpoken} tak bhar dein, warna ${soonestFee.toLocaleString("en-IN")} rupees late fee lag sakti hai.`
       : `Dhyaan rakhein, ${soonest.merchant} ki due date ${soonestSpoken} hai.`
     : "Abhi kisi bill par immediate due date nahi dikh rahi.";
 
   const templates: string[] = [
     // Style 0: Warm quick overview
-    `Namaste! Abhi aapke ${count} ${billWord} ka kul kharcha ${formattedTotal} rupaye bana hai. Isme ${fullList} shamil hain. ${dueLine}`,
+    `Namaste! Abhi aapke ${count} ${billWord} ka kul kharcha ${formattedTotal} rupees bana hai. Isme ${fullList} shamil hain. ${dueLine}`,
     // Style 1: Priority / savings-first coach
     soonest
-      ? `Pehle zaroori update — ${soonest.merchant} ka bill ${soonestSpoken} ko due hai${soonestFee > 0 ? `, time par pay karne se ${soonestFee.toLocaleString("en-IN")} rupaye bachte hain` : ""}. Kul milakar ${count} ${billWord} mein aapka total ${formattedTotal} rupaye hai: ${fullList}.`
-      : `Aapke paas abhi ${count} ${billWord} hain jinka total ${formattedTotal} rupaye hai. Sabse bada kharcha ${highest.merchant} ka ${getAmt(highest).toLocaleString("en-IN")} rupaye hai, aur sabse chhota ${lowest.merchant} ka ${getAmt(lowest).toLocaleString("en-IN")} rupaye.`,
+      ? `Pehle zaroori update — ${soonest.merchant} ka bill ${soonestSpoken} ko due hai${soonestFee > 0 ? `, time par pay karne se ${soonestFee.toLocaleString("en-IN")} rupees bachte hain` : ""}. Kul milakar ${count} ${billWord} mein aapka total ${formattedTotal} rupees hai: ${fullList}.`
+      : `Aapke paas abhi ${count} ${billWord} hain jinka total ${formattedTotal} rupees hai. Sabse bada kharcha ${highest.merchant} ka ${getAmt(highest).toLocaleString("en-IN")} rupees hai, aur sabse chhota ${lowest.merchant} ka ${getAmt(lowest).toLocaleString("en-IN")} rupees.`,
     // Style 2: Top spend insight
-    `Chaliye aapke kharche par ek nazar daalte hain. Total ${formattedTotal} rupaye mein sabse zyada ${highest.merchant} (${getAmt(highest).toLocaleString("en-IN")} rupaye) ka bill hai.${others.length > 0 ? ` Baaqi bills mein ${others.map(shortItem).join(" aur ")} hain.` : ""} ${dueLine}`,
+    `Chaliye aapke kharche par ek nazar daalte hain. Total ${formattedTotal} rupees mein sabse zyada ${highest.merchant} (${getAmt(highest).toLocaleString("en-IN")} rupees) ka bill hai.${others.length > 0 ? ` Baaqi bills mein ${others.map(shortItem).join(" aur ")} hain.` : ""} ${dueLine}`,
     // Style 3: Calm friendly recap
-    `Ek chhota recap: ${count} ${billWord} mila kar aapko ${formattedTotal} rupaye ka hisaab rakhna hai — ${fullList}. ${soonest ? `${soonest.merchant} ko ${soonestSpoken} se pehle clear kar lena smart rahega.` : "Sabhi bills abhi flexible date ke hain."}`,
+    `Ek chhota recap: ${count} ${billWord} mila kar aapko ${formattedTotal} rupees ka hisaab rakhna hai — ${fullList}. ${soonest ? `${soonest.merchant} ko ${soonestSpoken} se pehle clear kar lena smart rahega.` : "Sabhi bills abhi flexible date ke hain."}`,
   ];
 
   const fallbackSummary = templates[Math.abs(variantIndex) % templates.length];
@@ -921,7 +921,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
           messages: [
             {
               role: "system",
-              content: `You are KagazSaathi, a natural Indian voice assistant. Summarize the user's bills in 2-3 short Hinglish/Hindi sentences suited for text-to-speech. Tone: ${styleHint}. Use exact INR numbers from the JSON. Speak dates naturally (like "5 January", never "2027-01-05"). No markdown, no emojis. IMPORTANT: Use fresh phrasing and DO NOT repeat the previous summary's opening or sentence pattern.`,
+              content: `You are KagazSaathi, a natural Indian voice assistant. Summarize the user's bills in 2-3 short Hinglish/Hindi sentences suited for text-to-speech. Always write the currency word as "rupees" (never "rupaye" or "rupay"). Tone: ${styleHint}. Use exact INR numbers from the JSON. Speak dates naturally (like "5 January", never "2027-01-05"). No markdown, no emojis. IMPORTANT: Use fresh phrasing and DO NOT repeat the previous summary's opening or sentence pattern.`,
             },
             {
               role: "user",
@@ -1684,7 +1684,9 @@ function intToEnglishWords(n: number): string {
  * instead of Hindi number words ("chhiyattar hazaar...").
  */
 export function convertNumbersToEnglishSpeech(text: string): string {
-  return text.replace(/₹?\s*(\d{1,3}(?:,\d{2,3})+|\d+)(?:\.(\d{1,2}))?/g, (full, intPart: string, decPart?: string) => {
+  return text
+    .replace(/\b(?:rupaye|rupay|rupya)\b/gi, "rupees")
+    .replace(/₹?\s*(\d{1,3}(?:,\d{2,3})+|\d+)(?:\.(\d{1,2}))?/g, (full, intPart: string, decPart?: string) => {
     const num = Number(intPart.replace(/,/g, ""));
     if (!Number.isFinite(num) || num > 999_999_999) return full;
 

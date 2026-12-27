@@ -1,3 +1,4 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ClerkProvider, useAuth, useUser } from "@clerk/expo";
 import { StatusBar } from "expo-status-bar";
 import React, { useEffect, useRef, useState } from "react";
@@ -70,17 +71,6 @@ function ClerkAuthConnector({
   return null;
 }
 
-function mergeBillsById(localBills: Bill[], remoteBills: Bill[]): Bill[] {
-  const map = new Map<string, Bill>();
-  for (const b of remoteBills) map.set(b.id, b);
-  for (const b of localBills) {
-    if (!map.has(b.id)) map.set(b.id, b);
-  }
-  return Array.from(map.values()).sort(
-    (a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime(),
-  );
-}
-
 function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [bills, setBills] = useState<Bill[]>([]);
@@ -104,7 +94,18 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
   const syncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    void loadBills().then(setBills);
+    void (async () => {
+      const mode = await AsyncStorage.getItem("kagazsaathi_session_mode");
+      if (mode === "account") {
+        // Clear leftover signed-in bills if the user is no longer signed in
+        await saveBills([]);
+        setBills([]);
+        await AsyncStorage.setItem("kagazsaathi_session_mode", "guest");
+      } else {
+        const loaded = await loadBills();
+        setBills(loaded);
+      }
+    })();
     void loadPreferences().then(setPrefs);
 
     if (Platform.OS === "web" && typeof document !== "undefined") {
@@ -124,7 +125,7 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     };
   }, []);
 
-  // On sign-in: fetch remote bills, merge with local AsyncStorage bills, and save back to both
+  // On sign-in: load only the user's account bills from PostgreSQL (never merge Guest demo bills)
   useEffect(() => {
     if (!authState.isSignedIn) {
       hasSyncedUserRef.current = false;
@@ -138,16 +139,12 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
       try {
         const token = await authState.getToken();
         if (!token) return;
-        const [localBills, remoteBills] = await Promise.all([
-          loadBills(),
-          fetchRemoteBills(token),
-        ]);
-        const merged = mergeBillsById(localBills, remoteBills);
-        await saveBills(merged);
-        setBills(merged);
-        await syncRemoteBills(merged, token);
+        const remoteBills = await fetchRemoteBills(token);
+        await AsyncStorage.setItem("kagazsaathi_session_mode", "account");
+        await saveBills(remoteBills);
+        setBills(remoteBills);
       } catch {
-        // Keep local bills working even if sync endpoint is offline
+        // Keep current state if sync endpoint is unreachable
       } finally {
         setIsSyncingAccount(false);
       }
@@ -258,6 +255,29 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     setSelectedBill(updatedBill);
   }
 
+  async function handleSignOut() {
+    if (syncDebounceRef.current) {
+      clearTimeout(syncDebounceRef.current);
+      syncDebounceRef.current = null;
+    }
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    hasSyncedUserRef.current = false;
+    try {
+      await authState.signOut();
+    } finally {
+      await AsyncStorage.setItem("kagazsaathi_session_mode", "guest");
+      await saveBills([]);
+      setBills([]);
+      setSelectedBill(null);
+      setPendingDuplicate(null);
+      setUndoItem(null);
+      setEnteredWorkspace(false);
+    }
+  }
+
   // Automatically enter workspace once signed in
   useEffect(() => {
     if (authState.isSignedIn) {
@@ -319,7 +339,8 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
         userLabel={authState.userLabel}
         isSyncingAccount={isSyncingAccount}
         onOpenAuth={() => setShowAuthModal(true)}
-        onSignOut={authState.signOut}
+        onSignOut={handleSignOut}
+        onBackToOnboarding={() => setEnteredWorkspace(false)}
       />
       <BillDetailModal
         bill={selectedBill}

@@ -34,8 +34,6 @@ import {
 import { playSpeechFromUrl, stopSpeech } from "../services/audio";
 import {
   computeCategoryBreakdown,
-  computeCategorySpikeCallout,
-  computeLateFeeRisk,
   estimateAvoidedFee,
   type PlaybackPace,
 } from "../services/storage";
@@ -78,6 +76,7 @@ interface HomeScreenProps {
   isSyncingAccount?: boolean;
   onOpenAuth?: () => void;
   onSignOut?: () => Promise<void> | void;
+  onBackToOnboarding?: () => void;
 }
 
 const LOADING_STEPS = [
@@ -198,6 +197,7 @@ export function HomeScreen({
   isSyncingAccount,
   onOpenAuth,
   onSignOut,
+  onBackToOnboarding,
 }: HomeScreenProps) {
   const { width } = useWindowDimensions();
   const isDesktop = width >= 768;
@@ -217,6 +217,10 @@ export function HomeScreen({
 
   const [backendOffline, setBackendOffline] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
+  const [manualPreset, setManualPreset] = useState<{
+    category?: BillCategory;
+    item?: string;
+  } | null>(null);
   const [editingBudget, setEditingBudget] = useState(false);
   const [budgetDraft, setBudgetDraft] = useState(String(monthlyBudget));
 
@@ -244,6 +248,7 @@ export function HomeScreen({
   const [askAnswer, setAskAnswer] = useState<string | null>(null);
   const [askLoading, setAskLoading] = useState(false);
   const [loadingSampleMonth, setLoadingSampleMonth] = useState(false);
+  const [sampleLoadedMsg, setSampleLoadedMsg] = useState<string | null>(null);
 
   const [showVoicePanel, setShowVoicePanel] = useState(false);
   const [isListeningVoice, setIsListeningVoice] = useState(false);
@@ -320,12 +325,6 @@ export function HomeScreen({
     [bills],
   );
 
-  const lateFeeRisk = useMemo(() => computeLateFeeRisk(bills), [bills]);
-  const categorySpike = useMemo(
-    () => computeCategorySpikeCallout(categoryBreakdown, totalAmount),
-    [categoryBreakdown, totalAmount],
-  );
-
   const categorySubtotalMap = useMemo(() => {
     const m = new Map<BillCategory, number>();
     for (const item of categoryBreakdown) {
@@ -357,22 +356,6 @@ export function HomeScreen({
         .slice(0, 3),
     [bills],
   );
-
-  const smartInsightText = useMemo(() => {
-    if (bills.length === 0) {
-      return "Add your first bill to see late-fee risks and category insights.";
-    }
-    if (upcomingDueBills.length > 0) {
-      const top = upcomingDueBills[0];
-      const fee = estimateAvoidedFee(top);
-      const dueLbl = top.dueDate ? formatShortDate(top.dueDate) : "due date";
-      if (fee > 0) {
-        return `Paying ${top.merchant} before ${dueLbl} saves ~₹${fee.toLocaleString("en-IN")} in late penalties.`;
-      }
-      return `Next up: ${top.merchant} (₹${top.amount.toLocaleString("en-IN")}) due ${dueLbl}.`;
-    }
-    return categorySpike ?? "All tracked bills are paid or have no upcoming due dates.";
-  }, [bills.length, upcomingDueBills, categorySpike]);
 
   const filteredBills = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -550,27 +533,6 @@ export function HomeScreen({
     await action();
   }
 
-  async function handleAddTemplate(tpl: (typeof LEDGER_TEMPLATES)[number]) {
-    const bill: Bill = {
-      id: `${tpl.id}-${Date.now().toString().slice(-4)}`,
-      merchant: tpl.merchant,
-      item: tpl.item,
-      category: tpl.category,
-      billType: tpl.billType,
-      amount: tpl.amount,
-      previousArrears: null,
-      currentCharges: tpl.amount,
-      dueDate: tpl.dueDate,
-      latePenalty: tpl.latePenalty,
-      hindiLine: tpl.hindiLine,
-      targetLanguage: selectedLanguage,
-      pipelineMode: "fallback",
-      addedAt: new Date().toISOString(),
-    };
-    await onAddBill(bill);
-    setSummaryTranscript(null);
-  }
-
   async function handleLoadSampleMonth() {
     if (loadingSampleMonth) return;
     setLoadingSampleMonth(true);
@@ -601,6 +563,10 @@ export function HomeScreen({
         });
       }
       setSummaryTranscript(null);
+      setSampleLoadedMsg(
+        "✓ 3 sample bills loaded (₹6,130) — tap Listen in Hindi below!",
+      );
+      setTimeout(() => setSampleLoadedMsg(null), 4000);
     } finally {
       setLoadingSampleMonth(false);
     }
@@ -936,6 +902,18 @@ export function HomeScreen({
       <View style={styles.stickyHeaderShell}>
         <View style={[styles.topBar, isDesktop && styles.topBarDesktop]}>
           <View style={styles.brandWrap}>
+            {onBackToOnboarding && !userLabel && (
+              <Pressable
+                onPress={onBackToOnboarding}
+                accessibilityLabel="Back to onboarding page"
+                style={({ pressed }) => [
+                  styles.backOnboardingBtn,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                <Ionicons name="arrow-back" size={20} color={COLORS.accent} />
+              </Pressable>
+            )}
             <Text style={styles.wordmark}>KagazSaathi</Text>
             <View style={styles.badgePill}>
               <Text style={styles.badgeText}>Sarvam AI</Text>
@@ -1153,7 +1131,7 @@ export function HomeScreen({
             Every bill, notice, and expense — explained in your language with
             timely reminders.
           </Text>
-          {bills.length === 0 && (
+          {!userLabel && bills.length === 0 && (
             <Pressable
               disabled={loadingSampleMonth}
               onPress={() => void handleLoadSampleMonth()}
@@ -1163,18 +1141,37 @@ export function HomeScreen({
               ]}
             >
               {loadingSampleMonth ? (
-                <ActivityIndicator size="small" color={COLORS.accent} />
+                <ActivityIndicator size="small" color={COLORS.accentInk} />
               ) : (
                 <Ionicons
-                  name="sparkles-outline"
-                  size={13}
-                  color={COLORS.accent}
+                  name="sparkles"
+                  size={16}
+                  color={COLORS.accentInk}
                 />
               )}
               <Text style={styles.loadSampleMonthText}>
-                Load sample month (3 bills)
+                {loadingSampleMonth
+                  ? "Loading 3 sample bills..."
+                  : "Load sample month (3 bills)"}
               </Text>
+              {!loadingSampleMonth && (
+                <Ionicons
+                  name="arrow-forward"
+                  size={15}
+                  color={COLORS.accentInk}
+                />
+              )}
             </Pressable>
+          )}
+          {sampleLoadedMsg && (
+            <View style={styles.sampleLoadedBadge}>
+              <Ionicons
+                name="checkmark-circle"
+                size={15}
+                color={COLORS.sage}
+              />
+              <Text style={styles.sampleLoadedText}>{sampleLoadedMsg}</Text>
+            </View>
           )}
         </View>
 
@@ -1335,27 +1332,61 @@ export function HomeScreen({
               </View>
             )}
 
-            <View style={styles.sampleInlineRow}>
-              <Text style={styles.sampleLabel}>Demo:</Text>
-              <View style={styles.sampleRow}>
-                {SAMPLE_CHIPS.map((sample) => (
-                  <Pressable
-                    key={sample.id}
-                    disabled={isBusy}
-                    onPress={() => void handleSampleBill(sample.id)}
-                    style={({ pressed }) => [
-                      styles.samplePill,
-                      pressed && styles.pressedOpacity,
-                      isBusy && styles.disabledBtn,
-                    ]}
-                  >
-                    <Text style={styles.samplePillText}>
-                      {sample.name} · {sample.amountLabel}
-                    </Text>
-                  </Pressable>
-                ))}
+            {userLabel ? (
+              <View style={styles.sampleInlineRow}>
+                <Text style={styles.sampleLabel}>Quick:</Text>
+                <View style={styles.sampleRow}>
+                  {(
+                    [
+                      { label: "+ Electricity", category: "Utility", item: "Electricity Bill" },
+                      { label: "+ Rent", category: "Rent", item: "House Rent" },
+                      { label: "+ Grocery", category: "Grocery", item: "Groceries" },
+                      { label: "+ Medical", category: "Medical", item: "Medicines" },
+                    ] as const
+                  ).map((preset) => (
+                    <Pressable
+                      key={preset.label}
+                      disabled={isBusy}
+                      onPress={() => {
+                        setManualPreset({
+                          category: preset.category,
+                          item: preset.item,
+                        });
+                        setShowManualModal(true);
+                      }}
+                      style={({ pressed }) => [
+                        styles.samplePill,
+                        pressed && styles.pressedOpacity,
+                      ]}
+                    >
+                      <Text style={styles.samplePillText}>{preset.label}</Text>
+                    </Pressable>
+                  ))}
+                </View>
               </View>
-            </View>
+            ) : (
+              <View style={styles.sampleInlineRow}>
+                <Text style={styles.sampleLabel}>Demo:</Text>
+                <View style={styles.sampleRow}>
+                  {SAMPLE_CHIPS.map((sample) => (
+                    <Pressable
+                      key={sample.id}
+                      disabled={isBusy}
+                      onPress={() => void handleSampleBill(sample.id)}
+                      style={({ pressed }) => [
+                        styles.samplePill,
+                        pressed && styles.pressedOpacity,
+                        isBusy && styles.disabledBtn,
+                      ]}
+                    >
+                      <Text style={styles.samplePillText}>
+                        {sample.name} · {sample.amountLabel}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            )}
 
             {/* Bottom Speak Expense Trigger */}
             <View style={styles.bottomSpeakWrap}>
@@ -2438,7 +2469,11 @@ export function HomeScreen({
       <ManualBillModal
         visible={showManualModal}
         selectedLanguage={selectedLanguage}
-        onClose={() => setShowManualModal(false)}
+        initialPreset={manualPreset}
+        onClose={() => {
+          setShowManualModal(false);
+          setManualPreset(null);
+        }}
         onSaveBill={onAddBill}
       />
     </View>
@@ -2516,19 +2551,36 @@ const styles = StyleSheet.create({
   loadSampleMonthBtn: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    marginTop: 6,
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.line,
-    borderWidth: 1,
+    gap: 8,
+    marginTop: 10,
+    backgroundColor: COLORS.accent,
     borderRadius: 999,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    ...SOFT_SHADOW,
   },
   loadSampleMonthText: {
-    color: COLORS.accent,
-    fontSize: 12.5,
-    fontWeight: "600",
+    color: COLORS.accentInk,
+    fontSize: 14.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  sampleLoadedBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 10,
+    backgroundColor: COLORS.sageBg,
+    borderColor: "rgba(42, 89, 62, 0.25)",
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  sampleLoadedText: {
+    color: COLORS.sage,
+    fontSize: 13,
+    fontWeight: "700",
     fontFamily: FONTS.body,
   },
   kpiCardSaved: {
@@ -3094,6 +3146,11 @@ const styles = StyleSheet.create({
   headerNavTabTextActive: {
     color: COLORS.ink,
     fontWeight: "700",
+  },
+  backOnboardingBtn: {
+    padding: 4,
+    alignItems: "center",
+    justifyContent: "center",
   },
   headerRightGroup: {
     flexDirection: "row",

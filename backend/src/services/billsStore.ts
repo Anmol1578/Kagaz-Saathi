@@ -1,7 +1,17 @@
 import { PrismaClient, type UserBill } from "@prisma/client";
 import type { Bill, BillCategory } from "../types.js";
 
-const prisma = new PrismaClient();
+let prismaInstance: PrismaClient | null = null;
+
+function getPrisma(): PrismaClient {
+  if (!process.env.DATABASE_URL?.trim()) {
+    throw new Error("DATABASE_URL is not configured in backend/.env.");
+  }
+  if (!prismaInstance) {
+    prismaInstance = new PrismaClient();
+  }
+  return prismaInstance;
+}
 
 export interface StoredBill extends Bill {
   customCategory?: string;
@@ -40,6 +50,7 @@ function rowToBill(row: UserBill): StoredBill {
 }
 
 export async function getUserBills(userId: string): Promise<StoredBill[]> {
+  const prisma = getPrisma();
   const rows = await prisma.userBill.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },
@@ -51,6 +62,7 @@ export async function saveUserBills(
   userId: string,
   bills: StoredBill[],
 ): Promise<StoredBill[]> {
+  const prisma = getPrisma();
   const cleanBills = Array.isArray(bills) ? bills : [];
 
   await prisma.$transaction(async (tx) => {

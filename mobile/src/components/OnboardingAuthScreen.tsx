@@ -23,13 +23,13 @@ interface OnboardingAuthScreenProps {
 const HIGHLIGHTS = [
   {
     icon: "scan-outline" as const,
-    title: "Scan any English bill or notice",
-    desc: "Sarvam Vision + 105B pull out merchant, amount, due date, and late penalties automatically.",
+    title: "Scan any bill, receipt, or notice",
+    desc: "Sarvam Vision + 105B turn photos, PDFs, and alerts into exact amounts, due dates, and late penalties.",
   },
   {
     icon: "mic-outline" as const,
-    title: "Speak expenses & hear summaries",
-    desc: "Say 'Milk 36 ka, Biscuit 10 ka' or listen to your total in Hindi, Tamil, Telugu, Bengali, or Marathi.",
+    title: "Log daily expenses by voice & listen back",
+    desc: "Just say '499 ka Subscription liya hai' or '1200 Wifi ka recharge kiya hai'—and hear your total in Hindi, Tamil, Telugu, Bengali, or Marathi.",
   },
   {
     icon: "shield-checkmark-outline" as const,
@@ -360,9 +360,8 @@ export function OnboardingAuthScreen({
             </Text>
 
             <Text style={styles.heroSub}>
-              Upload English bills or speak daily expenses in Hindi &amp;
-              regional languages—get instant summaries, smart reminders, and
-              cloud sync.
+              Turn bills, notices, receipts, and daily spoken expenses into clear
+              summaries, smart reminders, and effortless savings.
             </Text>
 
             <View style={styles.highlightsList}>

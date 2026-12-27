@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Modal,
   Platform,
@@ -16,6 +16,7 @@ import type { Bill, BillCategory, SupportedLanguage } from "../types/bill";
 interface ManualBillModalProps {
   visible: boolean;
   selectedLanguage: SupportedLanguage;
+  initialPreset?: { category?: BillCategory; item?: string } | null;
   onClose: () => void;
   onSaveBill: (bill: Bill) => Promise<void>;
 }
@@ -41,6 +42,7 @@ const BILL_TYPES = [
 export function ManualBillModal({
   visible,
   selectedLanguage,
+  initialPreset,
   onClose,
   onSaveBill,
 }: ManualBillModalProps) {
@@ -55,6 +57,13 @@ export function ManualBillModal({
   const [latePenalty, setLatePenalty] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (visible && initialPreset) {
+      if (initialPreset.category) setCategory(initialPreset.category);
+      if (initialPreset.item) setItem(initialPreset.item);
+    }
+  }, [visible, initialPreset]);
 
   function resetForm() {
     setItem("");
