@@ -1,8 +1,21 @@
 import { Audio } from "expo-av";
+import { Platform } from "react-native";
 
 let activeSound: Audio.Sound | null = null;
+let activeWebAudio: HTMLAudioElement | null = null;
 
 export async function stopSpeech(): Promise<void> {
+  if (Platform.OS === "web" && activeWebAudio) {
+    try {
+      activeWebAudio.pause();
+      activeWebAudio.currentTime = 0;
+    } catch {
+      // Ignore web audio cleanup error
+    } finally {
+      activeWebAudio = null;
+    }
+  }
+
   if (!activeSound) return;
   try {
     await activeSound.stopAsync();
@@ -19,6 +32,22 @@ export async function playSpeechFromUrl(
   onFinished?: () => void,
 ): Promise<void> {
   await stopSpeech();
+
+  if (Platform.OS === "web" && typeof window !== "undefined") {
+    const audio = new window.Audio(uri);
+    activeWebAudio = audio;
+    audio.onended = () => {
+      activeWebAudio = null;
+      onFinished?.();
+    };
+    audio.onerror = () => {
+      activeWebAudio = null;
+      onFinished?.();
+    };
+    await audio.play();
+    return;
+  }
+
   await Audio.setAudioModeAsync({
     playsInSilentModeIOS: true,
     staysActiveInBackground: false,

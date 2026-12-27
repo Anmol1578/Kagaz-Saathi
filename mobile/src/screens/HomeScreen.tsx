@@ -1,47 +1,425 @@
+import { Ionicons } from "@expo/vector-icons";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
+  useWindowDimensions,
 } from "react-native";
-import { COLORS } from "../constants/theme";
-import { analyzeBillFile, analyzeBillText } from "../services/api";
+import { FaqSection } from "../components/FaqSection";
+import { ManualBillModal } from "../components/ManualBillModal";
+import { PipelineView } from "../components/PipelineView";
+import { RemindersView } from "../components/RemindersView";
+import { API_BASE_URL } from "../config";
+import { COLORS, FONTS, SOFT_SHADOW } from "../constants/theme";
 import {
+  analyzeBillFile,
+  analyzeBillText,
+  analyzeSampleBill,
+  fetchBackendHealth,
+  fetchExpenseSummary,
+  getSpeakUrl,
+} from "../services/api";
+import { playSpeechFromUrl, stopSpeech } from "../services/audio";
+import {
+  computeCategoryBreakdown,
+  computeCategorySpikeCallout,
+  computeLateFeeRisk,
+  estimateAvoidedFee,
+  type PlaybackPace,
+} from "../services/storage";
+import {
+  FILTER_CATEGORIES,
   LANGUAGE_OPTIONS,
-  SAMPLE_ELECTRICITY_BILL_TEXT,
-  type BillAnalysis,
+  SAMPLE_CHIPS,
+  type Bill,
+  type BillCategory,
+  type SampleId,
+  type SortOption,
   type SupportedLanguage,
 } from "../types/bill";
 
+type SectionKey = "overview" | "ledger" | "reminders" | "pipeline";
+
 interface HomeScreenProps {
+  bills: Bill[];
   selectedLanguage: SupportedLanguage;
+  monthlyBudget: number;
+  sortBy: SortOption;
+  playbackPace: PlaybackPace;
+  pendingDuplicate: Bill | null;
+  undoItem: Bill | null;
   onSelectLanguage: (lang: SupportedLanguage) => void;
-  onAnalysisComplete: (analysis: BillAnalysis) => void;
+  onChangeBudget: (amount: number) => void;
+  onChangeSort: (sort: SortOption) => void;
+  onChangePace: (pace: PlaybackPace) => void;
+  onAddBill: (bill: Bill) => Promise<void>;
+  onConfirmDuplicate: () => Promise<void>;
+  onDismissDuplicate: () => void;
+  onDeleteBill: (id: string) => Promise<Bill[]>;
+  onUndoDelete: () => Promise<void>;
+  onTogglePaid: (id: string) => Promise<void>;
+  onClearPaid: () => Promise<void>;
+  onUpdateBill: (updated: Bill) => Promise<void>;
+  onSelectBill: (bill: Bill) => void;
+  onEditBill?: (bill: Bill) => void;
 }
 
 const LOADING_STEPS = [
-  "Reading bill...",
-  "Extracting amounts & due date...",
-  "Preparing voice explanation...",
+  "Reading document",
+  "Extracting details",
+  "Preparing voice",
 ];
 
+const LEDGER_TEMPLATES: Array<{
+  id: string;
+  merchant: string;
+  item: string;
+  category: BillCategory;
+  billType: string;
+  amount: number;
+  dueDate: string | null;
+  latePenalty: string | null;
+  hindiLine: string;
+}> = [
+  {
+    id: "tpl-elec",
+    merchant: "UP Electricity Board",
+    item: "Electricity Bill",
+    category: "Utility",
+    billType: "Monthly Bill",
+    amount: 4200,
+    dueDate: "2027-01-05",
+    latePenalty: "5% late surcharge",
+    hindiLine:
+      "UP Electricity Board ka bijli bill 4,200 rupaye hai. Aakhiri tarikh 5 January hai, nahi to 5% late surcharge lagega.",
+  },
+  {
+    id: "tpl-wifi",
+    merchant: "JioFiber Postpaid",
+    item: "Home Broadband 150Mbps",
+    category: "Utility",
+    billType: "Subscription",
+    amount: 999,
+    dueDate: "2027-01-10",
+    latePenalty: "₹100 late fee",
+    hindiLine:
+      "JioFiber ka broadband bill 999 rupaye hai. Aakhiri tarikh 10 January hai.",
+  },
+  {
+    id: "tpl-groc",
+    merchant: "BigBasket Daily",
+    item: "Monthly Groceries",
+    category: "Grocery",
+    billType: "UPI Receipt",
+    amount: 1250,
+    dueDate: null,
+    latePenalty: null,
+    hindiLine:
+      "BigBasket se monthly groceries ka total bill 1,250 rupaye hai.",
+  },
+  {
+    id: "tpl-med",
+    merchant: "Apollo Pharmacy",
+    item: "Medicines & Supplements",
+    category: "Medical",
+    billType: "Store Bill",
+    amount: 680,
+    dueDate: null,
+    latePenalty: null,
+    hindiLine:
+      "Apollo Pharmacy se medicines aur supplements ka total bill 680 rupaye hai.",
+  },
+];
+
+function getCategoryIcon(
+  category: BillCategory,
+): keyof typeof Ionicons.glyphMap {
+  switch (category) {
+    case "Utility":
+      return "flash-outline";
+    case "Grocery":
+      return "basket-outline";
+    case "Medical":
+      return "medkit-outline";
+    case "Shopping":
+      return "bag-outline";
+    case "Rent":
+      return "home-outline";
+    default:
+      return "document-text-outline";
+  }
+}
+
+function formatShortDate(isoDate: string): string {
+  const date = new Date(`${isoDate}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return isoDate;
+  return date.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+}
+
 export function HomeScreen({
+  bills,
   selectedLanguage,
+  monthlyBudget,
+  sortBy,
+  playbackPace,
+  pendingDuplicate,
+  undoItem,
   onSelectLanguage,
-  onAnalysisComplete,
+  onChangeBudget,
+  onChangeSort,
+  onChangePace,
+  onAddBill,
+  onConfirmDuplicate,
+  onDismissDuplicate,
+  onDeleteBill,
+  onUndoDelete,
+  onTogglePaid,
+  onClearPaid,
+  onUpdateBill,
+  onSelectBill,
+  onEditBill,
 }: HomeScreenProps) {
+  const { width } = useWindowDimensions();
+  const isDesktop = width >= 768;
+
+  const scrollRef = useRef<ScrollView>(null);
+  const [activeTab, setActiveTab] = useState<SectionKey>("overview");
+  const [sectionOffsets, setSectionOffsets] = useState<
+    Record<SectionKey, number>
+  >({
+    overview: 0,
+    ledger: 0,
+    reminders: 0,
+    pipeline: 0,
+  });
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+
+  const [backendOffline, setBackendOffline] = useState(false);
+  const [showManualModal, setShowManualModal] = useState(false);
+  const [editingBudget, setEditingBudget] = useState(false);
+  const [budgetDraft, setBudgetDraft] = useState(String(monthlyBudget));
+
   const [loadingStep, setLoadingStep] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState<(() => Promise<void>) | null>(
     null,
   );
 
-  async function runPipeline(task: () => Promise<BillAnalysis>) {
+  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [pastedText, setPastedText] = useState("");
+
+  const [voiceState, setVoiceState] = useState<
+    "idle" | "loading" | "playing"
+  >("idle");
+  const [playingBillId, setPlayingBillId] = useState<string | null>(null);
+  const [summaryTranscript, setSummaryTranscript] = useState<string | null>(
+    null,
+  );
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [copiedReport, setCopiedReport] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState<
+    "All" | BillCategory
+  >("All");
+
+  async function verifyBackend() {
+    try {
+      await fetchBackendHealth();
+      setBackendOffline(false);
+    } catch {
+      setBackendOffline(true);
+    }
+  }
+
+  useEffect(() => {
+    void verifyBackend();
+  }, []);
+
+  const activeLangOption =
+    LANGUAGE_OPTIONS.find((item) => item.code === selectedLanguage) ??
+    LANGUAGE_OPTIONS[0];
+
+  const { totalAmount, pendingAmount, avoidedFees, hasPaid, upcomingCount } =
+    useMemo(() => {
+      let total = 0;
+      let pending = 0;
+      let saved = 0;
+      let paidExists = false;
+      let upcoming = 0;
+
+      for (const bill of bills) {
+        const amt = Number.isFinite(Number(bill.amount))
+          ? Number(bill.amount)
+          : 0;
+        total += amt;
+        if (bill.paid) {
+          paidExists = true;
+          saved += estimateAvoidedFee(bill);
+        } else {
+          pending += amt;
+          if (bill.dueDate) upcoming += 1;
+          if (bill.notificationId) {
+            saved += estimateAvoidedFee(bill);
+          }
+        }
+      }
+
+      return {
+        totalAmount: total,
+        pendingAmount: pending,
+        avoidedFees: saved,
+        hasPaid: paidExists,
+        upcomingCount: upcoming,
+      };
+    }, [bills]);
+
+  const budgetUsedPct =
+    monthlyBudget > 0
+      ? Math.min(100, Math.round((totalAmount / monthlyBudget) * 100))
+      : 0;
+  const budgetRemaining = Math.max(0, monthlyBudget - totalAmount);
+
+  const categoryBreakdown = useMemo(
+    () => computeCategoryBreakdown(bills),
+    [bills],
+  );
+
+  const lateFeeRisk = useMemo(() => computeLateFeeRisk(bills), [bills]);
+  const categorySpike = useMemo(
+    () => computeCategorySpikeCallout(categoryBreakdown, totalAmount),
+    [categoryBreakdown, totalAmount],
+  );
+
+  const categorySubtotalMap = useMemo(() => {
+    const m = new Map<BillCategory, number>();
+    for (const item of categoryBreakdown) {
+      m.set(item.category, item.total);
+    }
+    return m;
+  }, [categoryBreakdown]);
+
+  const upcomingDueBills = useMemo(
+    () =>
+      bills
+        .filter((b) => !b.paid && Boolean(b.dueDate))
+        .sort(
+          (a, b) =>
+            new Date(a.dueDate as string).getTime() -
+            new Date(b.dueDate as string).getTime(),
+        )
+        .slice(0, 3),
+    [bills],
+  );
+
+  const recentBills = useMemo(
+    () =>
+      [...bills]
+        .sort(
+          (a, b) =>
+            new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime(),
+        )
+        .slice(0, 3),
+    [bills],
+  );
+
+  const smartInsightText = useMemo(() => {
+    if (bills.length === 0) {
+      return "Add your first bill to see late-fee risks and category insights.";
+    }
+    if (upcomingDueBills.length > 0) {
+      const top = upcomingDueBills[0];
+      const fee = estimateAvoidedFee(top);
+      const dueLbl = top.dueDate ? formatShortDate(top.dueDate) : "due date";
+      if (fee > 0) {
+        return `Paying ${top.merchant} before ${dueLbl} saves ~₹${fee.toLocaleString("en-IN")} in late penalties.`;
+      }
+      return `Next up: ${top.merchant} (₹${top.amount.toLocaleString("en-IN")}) due ${dueLbl}.`;
+    }
+    return categorySpike ?? "All tracked bills are paid or have no upcoming due dates.";
+  }, [bills.length, upcomingDueBills, categorySpike]);
+
+  const filteredBills = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base = bills.filter((b) => {
+      const catMatch =
+        selectedCategory === "All" || b.category === selectedCategory;
+      if (!catMatch) return false;
+      if (!q) return true;
+      return (
+        b.item.toLowerCase().includes(q) ||
+        b.merchant.toLowerCase().includes(q) ||
+        b.category.toLowerCase().includes(q) ||
+        (b.customCategory?.toLowerCase().includes(q) ?? false) ||
+        (b.billType?.toLowerCase().includes(q) ?? false)
+      );
+    });
+
+    return [...base].sort((a, b) => {
+      if (sortBy === "highest") {
+        return Number(b.amount) - Number(a.amount);
+      }
+      if (sortBy === "dueSoon") {
+        if (!a.dueDate && !b.dueDate) return 0;
+        if (!a.dueDate) return 1;
+        if (!b.dueDate) return -1;
+        return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
+      }
+      return new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime();
+    });
+  }, [bills, searchQuery, selectedCategory, sortBy]);
+
+  const filteredTotals = useMemo(() => {
+    let sum = 0;
+    let pending = 0;
+    let paid = 0;
+    for (const b of filteredBills) {
+      const amt = Number.isFinite(Number(b.amount)) ? Number(b.amount) : 0;
+      sum += amt;
+      if (b.paid) paid += amt;
+      else pending += amt;
+    }
+    return { sum, pending, paid };
+  }, [filteredBills]);
+
+  function scrollToSection(key: SectionKey) {
+    setActiveTab(key);
+    const y = sectionOffsets[key] ?? 0;
+    scrollRef.current?.scrollTo({ y: Math.max(0, y - 8), animated: true });
+  }
+
+  function recordSectionLayout(key: SectionKey, y: number) {
+    setSectionOffsets((prev) => ({ ...prev, [key]: y }));
+  }
+
+  function handleScroll(y: number) {
+    const threshold = y + 180;
+    if (sectionOffsets.pipeline > 0 && threshold >= sectionOffsets.pipeline) {
+      setActiveTab("pipeline");
+    } else if (
+      sectionOffsets.reminders > 0 &&
+      threshold >= sectionOffsets.reminders
+    ) {
+      setActiveTab("reminders");
+    } else if (
+      sectionOffsets.ledger > 0 &&
+      threshold >= sectionOffsets.ledger
+    ) {
+      setActiveTab("ledger");
+    } else {
+      setActiveTab("overview");
+    }
+  }
+
+  async function runAnalyzePipeline(task: () => Promise<Bill>) {
     setError(null);
     setLoadingStep(0);
 
@@ -49,8 +427,11 @@ export function HomeScreen({
     const timer2 = setTimeout(() => setLoadingStep(2), 1400);
 
     try {
-      const result = await task();
-      onAnalysisComplete(result);
+      const bill = await task();
+      await onAddBill(bill);
+      setSummaryTranscript(null);
+      setShowPasteBox(false);
+      setPastedText("");
     } catch (err) {
       setError(
         err instanceof Error
@@ -64,10 +445,34 @@ export function HomeScreen({
     }
   }
 
+  async function handleUploadDocument() {
+    const result = await DocumentPicker.getDocumentAsync({
+      type: ["image/*", "application/pdf"],
+      copyToCacheDirectory: true,
+    });
+
+    if (result.canceled || !result.assets?.[0]) return;
+    const asset = result.assets[0];
+    const webFile = (asset as { file?: File }).file;
+
+    const action = () =>
+      runAnalyzePipeline(() =>
+        analyzeBillFile(
+          asset.uri,
+          asset.name,
+          asset.mimeType ?? "application/pdf",
+          selectedLanguage,
+          webFile,
+        ),
+      );
+    setLastAction(() => action);
+    await action();
+  }
+
   async function handleTakePhoto() {
     const permission = await ImagePicker.requestCameraPermissionsAsync();
     if (!permission.granted) {
-      setError("Camera permission is needed to scan your bill.");
+      setError("Camera permission is needed to capture a bill.");
       return;
     }
 
@@ -78,306 +483,2800 @@ export function HomeScreen({
 
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
+    const webFile = (asset as { file?: File }).file;
+
     const action = () =>
-      runPipeline(() =>
+      runAnalyzePipeline(() =>
         analyzeBillFile(
           asset.uri,
           asset.fileName ?? "bill-photo.jpg",
           asset.mimeType ?? "image/jpeg",
           selectedLanguage,
+          webFile,
         ),
       );
     setLastAction(() => action);
     await action();
   }
 
-  async function handleUploadDocument() {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: ["image/*", "application/pdf"],
-      copyToCacheDirectory: true,
-    });
-
-    if (result.canceled || !result.assets?.[0]) return;
-    const asset = result.assets[0];
+  async function handleAnalyzePastedText() {
+    if (!pastedText.trim()) {
+      setError("Paste a bill SMS, email, or notice text first.");
+      return;
+    }
+    const text = pastedText.trim();
     const action = () =>
-      runPipeline(() =>
-        analyzeBillFile(
-          asset.uri,
-          asset.name,
-          asset.mimeType ?? "application/pdf",
+      runAnalyzePipeline(() => analyzeBillText(text, selectedLanguage));
+    setLastAction(() => action);
+    await action();
+  }
+
+  async function handleSampleBill(sampleId: SampleId) {
+    const action = () =>
+      runAnalyzePipeline(() => analyzeSampleBill(sampleId, selectedLanguage));
+    setLastAction(() => action);
+    await action();
+  }
+
+  async function handleAddTemplate(tpl: (typeof LEDGER_TEMPLATES)[number]) {
+    const bill: Bill = {
+      id: `${tpl.id}-${Date.now().toString().slice(-4)}`,
+      merchant: tpl.merchant,
+      item: tpl.item,
+      category: tpl.category,
+      billType: tpl.billType,
+      amount: tpl.amount,
+      previousArrears: null,
+      currentCharges: tpl.amount,
+      dueDate: tpl.dueDate,
+      latePenalty: tpl.latePenalty,
+      hindiLine: tpl.hindiLine,
+      targetLanguage: selectedLanguage,
+      pipelineMode: "fallback",
+      addedAt: new Date().toISOString(),
+    };
+    await onAddBill(bill);
+    setSummaryTranscript(null);
+  }
+
+  async function handleSpeakTotal() {
+    setVoiceError(null);
+    setPlayingBillId(null);
+
+    if (voiceState === "playing") {
+      await stopSpeech();
+      setVoiceState("idle");
+      return;
+    }
+
+    setVoiceState("loading");
+    try {
+      const summary = await fetchExpenseSummary(bills, selectedLanguage);
+      setSummaryTranscript(summary.summaryText);
+
+      const url = getSpeakUrl(
+        summary.summaryText,
+        selectedLanguage,
+        activeLangOption.speaker,
+        playbackPace,
+      );
+      await playSpeechFromUrl(url, () => setVoiceState("idle"));
+      setVoiceState("playing");
+    } catch (err) {
+      setVoiceState("idle");
+      setVoiceError(
+        err instanceof Error ? err.message : "Could not play spoken summary.",
+      );
+    }
+  }
+
+  async function handlePlaySingleBill(bill: Bill) {
+    setVoiceError(null);
+    if (playingBillId === bill.id) {
+      await stopSpeech();
+      setPlayingBillId(null);
+      return;
+    }
+
+    setVoiceState("idle");
+    const lang = bill.targetLanguage || selectedLanguage;
+    const opt =
+      LANGUAGE_OPTIONS.find((item) => item.code === lang) ??
+      LANGUAGE_OPTIONS[0];
+
+    setPlayingBillId(bill.id);
+    try {
+      const url = getSpeakUrl(bill.hindiLine, lang, opt.speaker, playbackPace);
+      await playSpeechFromUrl(url, () => setPlayingBillId(null));
+    } catch {
+      setPlayingBillId(null);
+    }
+  }
+
+  async function handleDelete(id: string) {
+    if (playingBillId === id) {
+      await stopSpeech();
+      setPlayingBillId(null);
+    }
+    const updatedBills = await onDeleteBill(id);
+    if (summaryTranscript !== null) {
+      try {
+        const refreshed = await fetchExpenseSummary(
+          updatedBills,
           selectedLanguage,
-        ),
-      );
-    setLastAction(() => action);
-    await action();
+        );
+        setSummaryTranscript(refreshed.summaryText);
+      } catch {
+        setSummaryTranscript(null);
+      }
+    }
   }
 
-  async function handleSampleBill() {
-    const action = () =>
-      runPipeline(() =>
-        analyzeBillText(SAMPLE_ELECTRICITY_BILL_TEXT, selectedLanguage),
-      );
-    setLastAction(() => action);
-    await action();
+  async function handleCopyReport() {
+    if (Platform.OS !== "web" || typeof navigator === "undefined") return;
+    const lines = [
+      `KagazSaathi Expense Summary (${bills.length} bills) — Total: ₹${totalAmount.toLocaleString("en-IN")}`,
+      ...bills.map(
+        (b) =>
+          `- ${b.item} (${b.merchant}) [${b.customCategory || b.category}]: ₹${b.amount.toLocaleString("en-IN")}${b.dueDate ? ` | Due ${b.dueDate}` : ""}${b.paid ? " [PAID]" : ""}`,
+      ),
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(lines);
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 2200);
+    } catch {
+      // Ignore clipboard errors
+    }
+  }
+
+  function saveBudgetGoal() {
+    const parsed = Number(budgetDraft.replace(/[^\d]/g, ""));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      onChangeBudget(parsed);
+    }
+    setEditingBudget(false);
   }
 
   const isBusy = loadingStep !== null;
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.content}
-      showsVerticalScrollIndicator={false}
+    <View
+      style={[
+        styles.root,
+        isDesktop && Platform.OS === "web" && styles.rootWebFullHeight,
+      ]}
     >
-      <View style={styles.heroCard}>
-        <Text style={styles.eyebrow}>SARVAM AI VOICE EXPLAINER</Text>
-        <Text style={styles.title}>Understand any bill in seconds</Text>
-        <Text style={styles.subtitle}>
-          Snap a notice or upload a PDF. KagazSaathi explains the total, due
-          date, and late fee in plain spoken language.
-        </Text>
-      </View>
+      {/* Compact Sticky Top Header (60px) */}
+      <View style={styles.stickyHeaderShell}>
+        <View style={[styles.topBar, isDesktop && styles.topBarDesktop]}>
+          <View style={styles.brandWrap}>
+            <Text style={styles.wordmark}>KagazSaathi</Text>
+            <View style={styles.badgePill}>
+              <Text style={styles.badgeText}>Sarvam AI</Text>
+            </View>
+          </View>
 
-      <Text style={styles.sectionLabel}>Preferred Voice Language</Text>
-      <View style={styles.chipRow}>
-        {LANGUAGE_OPTIONS.map((option) => {
-          const active = option.code === selectedLanguage;
-          return (
+          {isDesktop && (
+            <View style={styles.headerNavTabs}>
+              {(
+                [
+                  { key: "overview", label: "Overview" },
+                  { key: "ledger", label: `Ledger (${bills.length})` },
+                  { key: "reminders", label: `Reminders (${upcomingCount})` },
+                  { key: "pipeline", label: "AI Pipeline" },
+                ] as const
+              ).map((tab) => {
+                const active = activeTab === tab.key;
+                return (
+                  <Pressable
+                    key={tab.key}
+                    onPress={() => scrollToSection(tab.key)}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    style={[
+                      styles.headerNavTab,
+                      active && styles.headerNavTabActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.headerNavTabText,
+                        active && styles.headerNavTabTextActive,
+                      ]}
+                    >
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+
+          <View style={styles.langDropdownWrap}>
             <Pressable
-              key={option.code}
               disabled={isBusy}
-              onPress={() => onSelectLanguage(option.code)}
-              style={[styles.chip, active && styles.chipActive]}
+              onPress={() => setLangMenuOpen((prev) => !prev)}
+              accessibilityLabel="Select language"
+              style={styles.langDropdownPill}
             >
-              <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                {option.label}
+              <Text style={styles.langDropdownText}>
+                {activeLangOption.label} ▾
               </Text>
             </Pressable>
-          );
-        })}
+
+            {langMenuOpen && (
+              <View style={styles.langMenu}>
+                {LANGUAGE_OPTIONS.map((option) => {
+                  const active = option.code === selectedLanguage;
+                  return (
+                    <Pressable
+                      key={option.code}
+                      onPress={() => {
+                        onSelectLanguage(option.code);
+                        setLangMenuOpen(false);
+                      }}
+                      style={[
+                        styles.langMenuItem,
+                        active && styles.langMenuItemActive,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.langMenuItemText,
+                          active && styles.langMenuItemTextActive,
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                      {active && (
+                        <Ionicons
+                          name="checkmark"
+                          size={14}
+                          color={COLORS.accent}
+                        />
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        </View>
       </View>
 
-      <View style={styles.actionsCard}>
-        <Pressable
-          disabled={isBusy}
-          onPress={handleTakePhoto}
-          style={({ pressed }) => [
-            styles.primaryBtn,
-            pressed && styles.primaryBtnPressed,
-            isBusy && styles.disabledBtn,
-          ]}
+      <ScrollView
+        ref={scrollRef}
+        style={styles.container}
+        contentContainerStyle={[
+          styles.canvas,
+          isDesktop && styles.canvasDesktop,
+        ]}
+        onScroll={(e) => handleScroll(e.nativeEvent.contentOffset.y)}
+        scrollEventThrottle={100}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* PAGE 1: OVERVIEW */}
+        <View
+          style={styles.pageBand}
+          onLayout={(e) =>
+            recordSectionLayout("overview", e.nativeEvent.layout.y)
+          }
         >
-          <Text style={styles.primaryBtnText}>Take Photo of Bill</Text>
-        </Pressable>
+        {/* Smart Unreachable Backend Banner */}
+        {backendOffline && (
+          <View style={styles.offlineBanner}>
+            <View style={styles.offlineTextWrap}>
+              <Text style={styles.offlineTitle}>
+                Backend unreachable at {API_BASE_URL}
+              </Text>
+              <Text style={styles.offlineSub}>
+                Start `/backend` or update EXPO_PUBLIC_API_URL in mobile/.env
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => void verifyBackend()}
+              style={styles.offlineRetryBtn}
+            >
+              <Text style={styles.offlineRetryText}>Retry</Text>
+            </Pressable>
+          </View>
+        )}
 
-        <Pressable
-          disabled={isBusy}
-          onPress={handleUploadDocument}
-          style={({ pressed }) => [
-            styles.secondaryBtn,
-            pressed && styles.secondaryBtnPressed,
-            isBusy && styles.disabledBtn,
-          ]}
-        >
-          <Text style={styles.secondaryBtnText}>Upload PDF / Image</Text>
-        </Pressable>
+        {/* Duplicate Bill Confirmation Banner */}
+        {pendingDuplicate && (
+          <View style={styles.duplicateBanner}>
+            <Text style={styles.duplicateText}>
+              Looks like this {pendingDuplicate.merchant} ₹
+              {pendingDuplicate.amount.toLocaleString("en-IN")} bill is already
+              saved. Add anyway?
+            </Text>
+            <View style={styles.duplicateActions}>
+              <Pressable
+                onPress={() => void onConfirmDuplicate()}
+                style={styles.duplicateAddBtn}
+              >
+                <Text style={styles.duplicateAddText}>Add anyway</Text>
+              </Pressable>
+              <Pressable
+                onPress={onDismissDuplicate}
+                style={styles.duplicateDismissBtn}
+              >
+                <Text style={styles.duplicateDismissText}>Dismiss</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
 
-        <View style={styles.dividerRow}>
-          <View style={styles.dividerLine} />
-          <Text style={styles.dividerText}>INSTANT DEMO</Text>
-          <View style={styles.dividerLine} />
+        {/* Centered Impactful Header */}
+        <View style={styles.dashboardHeader}>
+          <Text
+            style={[
+              styles.dashboardTitle,
+              isDesktop && styles.dashboardTitleDesktop,
+            ]}
+          >
+            Know where{" "}
+            <Text style={styles.dashboardTitleAccent}>every rupee</Text> goes.
+          </Text>
+          <Text
+            style={[
+              styles.dashboardSubtitle,
+              isDesktop && styles.dashboardSubtitleDesktop,
+            ]}
+          >
+            Every bill, notice, and expense — explained in your language with
+            timely reminders.
+          </Text>
         </View>
 
-        <Pressable
-          disabled={isBusy}
-          onPress={handleSampleBill}
-          style={({ pressed }) => [
-            styles.sampleBtn,
-            pressed && styles.secondaryBtnPressed,
-            isBusy && styles.disabledBtn,
-          ]}
-        >
-          <Text style={styles.sampleBtnTitle}>Try Sample Electricity Bill</Text>
-          <Text style={styles.sampleBtnSub}>
-            UP Electricity Board · ₹4,200 due 2027-01-05 · 5% late fee
-          </Text>
-        </Pressable>
-      </View>
+        {/* 4-Card KPI Summary Strip */}
+        <View style={[styles.kpiGrid, isDesktop && styles.kpiGridDesktop]}>
+          <View style={styles.kpiCard}>
+            <Text style={styles.kpiLabel}>Total Spent</Text>
+            <Text style={styles.kpiValue}>
+              ₹{totalAmount.toLocaleString("en-IN")}
+            </Text>
+            <Text style={styles.kpiMeta}>
+              {bills.length} {bills.length === 1 ? "bill" : "bills"} tracked
+            </Text>
+          </View>
 
-      {isBusy && (
-        <View style={styles.statusCard}>
-          <ActivityIndicator color={COLORS.primary} size="small" />
-          <View style={styles.statusTextWrap}>
-            {LOADING_STEPS.map((label, idx) => {
-              const active = idx === loadingStep;
-              const done = idx < loadingStep;
-              return (
+          <View style={styles.kpiCard}>
+            <Text style={styles.kpiLabel}>Pending Due</Text>
+            <Text style={styles.kpiValue}>
+              ₹{pendingAmount.toLocaleString("en-IN")}
+            </Text>
+            <Text style={styles.kpiMeta}>
+              {upcomingCount} with due dates
+            </Text>
+          </View>
+
+          <View style={styles.kpiCard}>
+            <Text style={styles.kpiLabel}>Late Fees Avoided</Text>
+            <Text style={[styles.kpiValue, styles.kpiValueSage]}>
+              ₹{avoidedFees.toLocaleString("en-IN")}
+            </Text>
+            <Text style={styles.kpiMeta}>Save More Money</Text>
+          </View>
+
+          <View style={styles.kpiCard}>
+            <Text style={styles.kpiLabel}>Budget Remaining</Text>
+            <Text style={styles.kpiValue}>
+              ₹{budgetRemaining.toLocaleString("en-IN")}
+            </Text>
+            <Text style={styles.kpiMeta}>
+              {budgetUsedPct}% of ₹{monthlyBudget.toLocaleString("en-IN")}
+            </Text>
+          </View>
+        </View>
+
+        {/* Unified Single Workspace Card (2x2 with hairline dividers) */}
+        <View style={styles.unifiedCard}>
+          <View style={[styles.unifiedRow, isDesktop && styles.unifiedRowDesktop]}>
+            {/* Top-Left: Calm Bill Composer */}
+            <View
+              style={[
+                styles.unifiedCell,
+                isDesktop && styles.unifiedCellLeftBorder,
+                !isDesktop && styles.unifiedCellBottomBorder,
+              ]}
+            >
+            <View style={styles.composerHead}>
+              <Text style={styles.composerTitle}>Add or scan a bill</Text>
+              <Text style={styles.composerSubtitle}>
+                Upload a photo or PDF, type details manually, or paste any SMS
+                notice to understand it instantly.
+              </Text>
+            </View>
+
+            <Pressable
+              disabled={isBusy}
+              onPress={() => void handleUploadDocument()}
+              style={({ pressed }) => [
+                styles.primaryBtnFull,
+                pressed && styles.pressedOpacity,
+                isBusy && styles.disabledBtn,
+              ]}
+            >
+              <Ionicons
+                name="document-text-outline"
+                size={17}
+                color={COLORS.accentInk}
+              />
+              <Text style={styles.primaryBtnText}>Upload bill / PDF</Text>
+            </Pressable>
+
+            <View style={styles.secondaryActionRow}>
+              <Pressable
+                disabled={isBusy}
+                onPress={() => void handleTakePhoto()}
+                style={({ pressed }) => [
+                  styles.subtleActionBtn,
+                  pressed && styles.pressedOpacity,
+                  isBusy && styles.disabledBtn,
+                ]}
+              >
+                <Ionicons name="camera-outline" size={16} color="#1C1917" />
+                <Text style={styles.subtleActionText}>Take photo</Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setShowManualModal(true)}
+                style={({ pressed }) => [
+                  styles.subtleActionBtn,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                <Ionicons name="create-outline" size={16} color="#1C1917" />
+                <Text style={styles.subtleActionText}>Add manually</Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setShowPasteBox((prev) => !prev)}
+                style={({ pressed }) => [
+                  styles.subtleActionBtn,
+                  showPasteBox && styles.subtleActionBtnActive,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                <Ionicons
+                  name="clipboard-outline"
+                  size={16}
+                  color={showPasteBox ? COLORS.accent : "#1C1917"}
+                />
                 <Text
-                  key={label}
                   style={[
-                    styles.stepText,
-                    active && styles.stepTextActive,
-                    done && styles.stepTextDone,
+                    styles.subtleActionText,
+                    showPasteBox && styles.secondaryBtnTextActive,
                   ]}
                 >
-                  {done ? "✓ " : active ? "● " : "○ "}
-                  {label}
+                  {showPasteBox ? "Hide SMS" : "Paste SMS"}
                 </Text>
+              </Pressable>
+            </View>
+
+            {showPasteBox && (
+              <View style={styles.pasteBox}>
+                <TextInput
+                  multiline
+                  value={pastedText}
+                  onChangeText={setPastedText}
+                  placeholder="Paste English bill, UPI receipt, or disconnection notice..."
+                  placeholderTextColor={COLORS.muted}
+                  style={styles.pasteInput}
+                />
+                <Pressable
+                  disabled={isBusy}
+                  onPress={() => void handleAnalyzePastedText()}
+                  style={styles.analyzeTextBtn}
+                >
+                  <Text style={styles.analyzeTextLabel}>Extract & explain</Text>
+                </Pressable>
+              </View>
+            )}
+
+            <View style={styles.sampleInlineRow}>
+              <Text style={styles.sampleLabel}>Demo:</Text>
+              <View style={styles.sampleRow}>
+                {SAMPLE_CHIPS.map((sample) => (
+                  <Pressable
+                    key={sample.id}
+                    disabled={isBusy}
+                    onPress={() => void handleSampleBill(sample.id)}
+                    style={({ pressed }) => [
+                      styles.samplePill,
+                      pressed && styles.pressedOpacity,
+                      isBusy && styles.disabledBtn,
+                    ]}
+                  >
+                    <Text style={styles.samplePillText}>
+                      {sample.name} · {sample.amountLabel}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+
+            {isBusy && (
+              <View style={styles.progressStrip}>
+                <ActivityIndicator color={COLORS.accent} size="small" />
+                <Text style={styles.progressText}>
+                  {LOADING_STEPS.map((step, idx) =>
+                    idx === loadingStep
+                      ? step
+                      : idx < loadingStep
+                        ? `✓ ${step}`
+                        : step,
+                  ).join("  →  ")}
+                </Text>
+              </View>
+            )}
+
+            {error && (
+              <View style={styles.errorCard}>
+                <Text style={styles.errorText}>{error}</Text>
+                {lastAction && (
+                  <Pressable onPress={() => void lastAction()}>
+                    <Text style={styles.retryLink}>Retry</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </View>
+
+          {/* Top-Right: Total Spent & Voice Summary */}
+          <View style={[styles.unifiedCell, isDesktop && styles.colHalf]}>
+            <View style={styles.previewTop}>
+              <View>
+                <Text style={styles.eyebrow}>Total spent</Text>
+                <Text style={styles.monoMetric}>
+                  ₹{totalAmount.toLocaleString("en-IN")}
+                </Text>
+              </View>
+
+              <Pressable
+                onPress={() => {
+                  setBudgetDraft(String(monthlyBudget));
+                  setEditingBudget((prev) => !prev);
+                }}
+                accessibilityLabel={
+                  editingBudget ? "Cancel editing budget" : "Edit monthly budget"
+                }
+                style={({ pressed }) => [
+                  styles.editBudgetPill,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                <Ionicons
+                  name={editingBudget ? "close" : "create-outline"}
+                  size={14}
+                  color={COLORS.accent}
+                />
+                <Text style={styles.editBudgetPillText}>
+                  {editingBudget ? "Cancel" : "Edit budget"}
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.metricMeta}>
+              ₹{pendingAmount.toLocaleString("en-IN")} pending · ₹
+              {avoidedFees.toLocaleString("en-IN")} saved in late fees ·{" "}
+              {bills.length} bill(s)
+            </Text>
+
+            {/* Monthly Budget Meter */}
+            <View style={styles.budgetBox}>
+              <View style={styles.budgetTop}>
+                <Text style={styles.budgetLabel}>
+                  Monthly budget: ₹{monthlyBudget.toLocaleString("en-IN")}
+                </Text>
+                <Text style={styles.budgetSub}>
+                  {budgetUsedPct}% used
+                </Text>
+              </View>
+
+              {editingBudget && (
+                <View style={styles.budgetEditRow}>
+                  <TextInput
+                    value={budgetDraft}
+                    onChangeText={setBudgetDraft}
+                    keyboardType="numeric"
+                    style={styles.budgetInput}
+                  />
+                  <Pressable
+                    onPress={saveBudgetGoal}
+                    style={styles.budgetSaveBtn}
+                  >
+                    <Text style={styles.budgetSaveText}>Save</Text>
+                  </Pressable>
+                </View>
+              )}
+
+              <View style={styles.barTrack}>
+                <View
+                  style={[
+                    styles.budgetFill,
+                    { width: `${budgetUsedPct}%` },
+                    budgetUsedPct >= 90 && styles.budgetFillWarn,
+                  ]}
+                />
+              </View>
+              <Text style={styles.budgetSub}>
+                ₹{budgetRemaining.toLocaleString("en-IN")} remaining
+              </Text>
+            </View>
+
+            <View style={styles.playerRow}>
+              <Pressable
+                disabled={voiceState === "loading"}
+                onPress={() => void handleSpeakTotal()}
+                accessibilityLabel={
+                  voiceState === "playing"
+                    ? "Stop voice summary"
+                    : `Listen in ${activeLangOption.label}`
+                }
+                style={({ pressed }) => [
+                  styles.listenBtn,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                {voiceState === "loading" ? (
+                  <>
+                    <ActivityIndicator color={COLORS.accentInk} size="small" />
+                    <Text style={styles.listenBtnText}>Loading...</Text>
+                  </>
+                ) : (
+                  <>
+                    {voiceState === "playing" && (
+                      <View style={styles.playingPulseDot} />
+                    )}
+                    <Ionicons
+                      name={voiceState === "playing" ? "pause" : "play"}
+                      size={15}
+                      color={COLORS.accentInk}
+                    />
+                    <Text style={styles.listenBtnText}>
+                      {voiceState === "playing"
+                        ? "Stop voice"
+                        : `Listen in ${activeLangOption.label}`}
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+
+              <View style={styles.paceGroup}>
+                {([0.9, 1.0, 1.15] as const).map((pace) => {
+                  const active = playbackPace === pace;
+                  return (
+                    <Pressable
+                      key={pace}
+                      onPress={() => onChangePace(pace)}
+                      accessibilityLabel={`Set playback speed ${pace}x`}
+                      style={[styles.paceBtn, active && styles.paceBtnActive]}
+                    >
+                      <Text
+                        style={[
+                          styles.paceText,
+                          active && styles.paceTextActive,
+                        ]}
+                      >
+                        {pace}x
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {Platform.OS === "web" && bills.length > 0 && (
+                <Pressable
+                  onPress={() => void handleCopyReport()}
+                  style={styles.copyBtn}
+                >
+                  <Ionicons
+                    name={copiedReport ? "checkmark" : "copy-outline"}
+                    size={14}
+                    color={COLORS.ink}
+                  />
+                  <Text style={styles.copyBtnText}>
+                    {copiedReport ? "Copied" : "Copy report"}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            <View style={styles.quoteStrip}>
+              <Text
+                style={
+                  summaryTranscript ? styles.quoteText : styles.quotePlaceholder
+                }
+              >
+                {summaryTranscript ??
+                  `Tap "Listen in ${activeLangOption.label}" to hear a natural spoken summary of your total spending, items, and merchants.`}
+              </Text>
+            </View>
+
+            {voiceError && <Text style={styles.errorText}>{voiceError}</Text>}
+          </View>
+        </View>
+
+        {/* Hairline Horizontal Divider */}
+        <View style={styles.unifiedHorizontalDivider} />
+
+        {/* Bottom Row inside Unified Card */}
+        <View style={[styles.unifiedRow, isDesktop && styles.unifiedRowDesktop]}>
+          {/* Bottom-Left: Category Breakdown */}
+          <View
+            style={[
+              styles.unifiedCell,
+              isDesktop && styles.unifiedCellLeftBorder,
+              !isDesktop && styles.unifiedCellBottomBorder,
+            ]}
+          >
+            <View style={styles.secondaryCardHead}>
+              <Text style={styles.cardTitle}>Category Breakdown</Text>
+              <Text style={styles.cardSubtitle}>
+                {bills.length > 0 ? `${categoryBreakdown.length} active` : "Guide"}
+              </Text>
+            </View>
+
+            {categoryBreakdown.length === 0 ? (
+              <View style={styles.placeholderCats}>
+                {(["Utility", "Grocery", "Medical", "Rent"] as const).map((cat) => (
+                  <View key={cat} style={styles.barRow}>
+                    <View style={styles.barLabelRow}>
+                      <Text style={styles.barCategory}>{cat}</Text>
+                      <Text style={styles.barAmount}>₹0 (0%)</Text>
+                    </View>
+                    <View style={styles.barTrack}>
+                      <View style={[styles.barFillMuted, { width: "4%" }]} />
+                    </View>
+                  </View>
+                ))}
+              </View>
+            ) : (
+              <View style={styles.breakdownBox}>
+                {categoryBreakdown.map((item) => {
+                  const pct =
+                    totalAmount > 0
+                      ? Math.round((item.total / totalAmount) * 100)
+                      : 0;
+                  return (
+                    <View key={item.category} style={styles.barRow}>
+                      <View style={styles.barLabelRow}>
+                        <Text style={styles.barCategory}>{item.category}</Text>
+                        <Text style={styles.barAmount}>
+                          ₹{item.total.toLocaleString("en-IN")} ({pct}%)
+                        </Text>
+                      </View>
+                      <View style={styles.barTrack}>
+                        <View
+                          style={[
+                            styles.barFill,
+                            { width: `${Math.max(5, pct)}%` },
+                          ]}
+                        />
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          {/* Bottom-Right: Upcoming Due Soon & Recent Bills */}
+          <View style={[styles.unifiedCell, isDesktop && styles.colHalf]}>
+            <Text style={styles.cardTitle}>Upcoming Due Soon</Text>
+            {upcomingDueBills.length === 0 ? (
+              <View style={styles.emptyHelperRow}>
+                <Text style={styles.mutedNote}>
+                  No unpaid bills with due dates yet.
+                </Text>
+                <Pressable onPress={() => setShowManualModal(true)}>
+                  <Text style={styles.quietAddLink}>Add bill →</Text>
+                </Pressable>
+              </View>
+            ) : (
+              upcomingDueBills.map((bill) => (
+                <View key={`due-${bill.id}`} style={styles.compactListRow}>
+                  <View style={styles.compactListInfo}>
+                    <Text style={styles.compactListTitle} numberOfLines={1}>
+                      {bill.merchant}
+                    </Text>
+                    <Text style={styles.compactListSub}>
+                      Due {bill.dueDate ? formatShortDate(bill.dueDate) : "—"}
+                      {bill.latePenalty ? ` · ${bill.latePenalty}` : ""}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => scrollToSection("reminders")}
+                    style={styles.miniActionBtn}
+                  >
+                    <Text style={styles.miniActionText}>Remind</Text>
+                  </Pressable>
+                </View>
+              ))
+            )}
+
+            <Text style={[styles.cardTitle, styles.recentHeading]}>
+              Recent Bills
+            </Text>
+            {recentBills.length === 0 ? (
+              <Text style={styles.mutedNote}>
+                Added bills will appear here for quick playback.
+              </Text>
+            ) : (
+              recentBills.map((bill) => (
+                <View key={`rec-${bill.id}`} style={styles.compactListRow}>
+                  <View style={styles.compactListInfo}>
+                    <Text style={styles.compactListTitle} numberOfLines={1}>
+                      {bill.item}
+                    </Text>
+                    <Text style={styles.compactListSub}>
+                      {bill.merchant} · ₹{bill.amount.toLocaleString("en-IN")}
+                    </Text>
+                  </View>
+                  <View style={styles.miniActionsRow}>
+                    <Pressable
+                      onPress={() => void handlePlaySingleBill(bill)}
+                      accessibilityLabel={`Play ${bill.item}`}
+                      style={styles.miniActionBtn}
+                    >
+                      <Text style={styles.miniActionText}>
+                        {playingBillId === bill.id ? "Stop" : "▶ Play"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => onSelectBill(bill)}
+                      accessibilityLabel={`Open ${bill.item}`}
+                      style={styles.miniOpenBtn}
+                    >
+                      <Text style={styles.miniOpenText}>Open</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))
+            )}
+          </View>
+        </View>
+        </View>
+        </View>
+
+        {/* PAGE 2: EXPENSE LEDGER */}
+        <View
+          style={[styles.tabSection, styles.sectionDivider]}
+          onLayout={(e) =>
+            recordSectionLayout("ledger", e.nativeEvent.layout.y)
+          }
+        >
+          <View>
+            <Text style={styles.eyebrow}>Expense ledger</Text>
+            <Text style={styles.sectionHeading}>
+              Recorded Bills & Notices ({filteredBills.length})
+            </Text>
+          </View>
+
+          <View
+            style={[
+              styles.ledgerToolbar,
+              isDesktop && styles.ledgerToolbarDesktop,
+            ]}
+          >
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filterRow}
+              style={isDesktop ? styles.filterScrollDesktop : undefined}
+            >
+              {FILTER_CATEGORIES.map((category) => {
+                const active = selectedCategory === category;
+                const subtotal =
+                  category === "All"
+                    ? totalAmount
+                    : (categorySubtotalMap.get(category) ?? 0);
+                const label =
+                  bills.length > 0 && subtotal > 0
+                    ? `${category} · ₹${subtotal.toLocaleString("en-IN")}`
+                    : category;
+                return (
+                  <Pressable
+                    key={category}
+                    onPress={() => setSelectedCategory(category)}
+                    style={[
+                      styles.filterPill,
+                      active && styles.filterPillActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.filterPillText,
+                        active && styles.filterPillTextActive,
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <View style={styles.searchWrap}>
+              <Ionicons name="search-outline" size={15} color={COLORS.muted} />
+              <TextInput
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder="Search bills..."
+                placeholderTextColor={COLORS.muted}
+                style={styles.searchInput}
+              />
+              {searchQuery.length > 0 && (
+                <Pressable
+                  onPress={() => setSearchQuery("")}
+                  accessibilityLabel="Clear search"
+                >
+                  <Ionicons
+                    name="close-circle"
+                    size={15}
+                    color={COLORS.muted}
+                  />
+                </Pressable>
+              )}
+            </View>
+          </View>
+
+          {/* Refined Totals + Sort Toolbar */}
+          <View style={styles.liveTotalsBar}>
+            <View style={styles.totalsStatGroup}>
+              <Text style={styles.statCountText}>
+                {filteredBills.length}{" "}
+                {filteredBills.length === 1 ? "bill" : "bills"}
+              </Text>
+              <View style={styles.statDivider} />
+              <Text style={styles.statLabel}>
+                Total{" "}
+                <Text style={styles.statValue}>
+                  ₹{filteredTotals.sum.toLocaleString("en-IN")}
+                </Text>
+              </Text>
+              <View style={styles.statDivider} />
+              <Text style={styles.statLabel}>
+                Pending{" "}
+                <Text style={styles.statValue}>
+                  ₹{filteredTotals.pending.toLocaleString("en-IN")}
+                </Text>
+              </Text>
+              <View style={styles.statDivider} />
+              <Text style={styles.statLabel}>
+                Paid{" "}
+                <Text style={styles.statValueSage}>
+                  ₹{filteredTotals.paid.toLocaleString("en-IN")}
+                </Text>
+              </Text>
+            </View>
+
+            <View style={styles.toolbarRightGroup}>
+              <View style={styles.sortSegmentedTrack}>
+                {(
+                  [
+                    { key: "newest", label: "Newest" },
+                    { key: "highest", label: "Highest" },
+                    { key: "dueSoon", label: "Due soon" },
+                  ] as const
+                ).map((opt) => {
+                  const active = sortBy === opt.key;
+                  return (
+                    <Pressable
+                      key={opt.key}
+                      onPress={() => onChangeSort(opt.key)}
+                      style={[
+                        styles.sortSegmentBtn,
+                        active && styles.sortSegmentBtnActive,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.sortSegmentText,
+                          active && styles.sortSegmentTextActive,
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {Platform.OS === "web" && (
+                <Pressable
+                  onPress={() => void handleCopyReport()}
+                  style={styles.copySummaryBtn}
+                >
+                  <Ionicons
+                    name={copiedReport ? "checkmark" : "copy-outline"}
+                    size={13}
+                    color={COLORS.accent}
+                  />
+                  <Text style={styles.copySummaryText}>
+                    {copiedReport ? "Copied" : "Copy"}
+                  </Text>
+                </Pressable>
+              )}
+
+              {hasPaid && (
+                <Pressable onPress={() => void onClearPaid()}>
+                  <Text style={styles.clearPaidText}>Clear paid</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+
+          {filteredBills.length === 0 ? (
+            <View style={styles.templatesWrap}>
+              {selectedCategory === "All" && !searchQuery ? (
+                <View style={styles.emptyLedgerCard}>
+                  <View style={styles.emptyIconCircle}>
+                    <Ionicons
+                      name="document-text-outline"
+                      size={26}
+                      color={COLORS.muted}
+                    />
+                  </View>
+                  <Text style={styles.emptyLedgerTitle}>
+                    No bills recorded yet
+                  </Text>
+                  <View style={styles.emptyActionRow}>
+                    <Pressable
+                      disabled={isBusy}
+                      onPress={() => void handleUploadDocument()}
+                      style={styles.emptyPrimaryPill}
+                    >
+                      <Ionicons
+                        name="document-text-outline"
+                        size={15}
+                        color={COLORS.accentInk}
+                      />
+                      <Text style={styles.emptyPrimaryText}>
+                        Upload Bill / PDF
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => setShowManualModal(true)}
+                      style={styles.emptyOutlinePill}
+                    >
+                      <Ionicons
+                        name="create-outline"
+                        size={15}
+                        color={COLORS.ink}
+                      />
+                      <Text style={styles.emptyOutlineText}>Add Manually</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <Text style={styles.templatesIntro}>
+                  No matching bills for this filter.
+                </Text>
+              )}
+
+              {selectedCategory === "All" && !searchQuery && (
+                <View style={styles.supportedDocsSection}>
+                  <Text style={styles.templatesIntro}>Supported documents</Text>
+                  <View
+                    style={[
+                      styles.supportedDocsGrid,
+                      isDesktop && styles.supportedDocsGridDesktop,
+                    ]}
+                  >
+                    {[
+                      {
+                        icon: "flash-outline" as const,
+                        label: "Utility Bills & PDFs",
+                        sub: "Electricity, water, gas",
+                      },
+                      {
+                        icon: "phone-portrait-outline" as const,
+                        label: "UPI Screenshots",
+                        sub: "GPay, PhonePe, Paytm",
+                      },
+                      {
+                        icon: "basket-outline" as const,
+                        label: "Grocery & Pharmacy Receipts",
+                        sub: "BigBasket, Apollo",
+                      },
+                      {
+                        icon: "business-outline" as const,
+                        label: "Bank / Society Notices",
+                        sub: "Maintenance & bank letters",
+                      },
+                    ].map((doc) => (
+                      <Pressable
+                        key={doc.label}
+                        disabled={isBusy}
+                        onPress={() => void handleUploadDocument()}
+                        style={({ pressed }) => [
+                          styles.supportedDocTile,
+                          pressed && styles.pressedOpacity,
+                        ]}
+                      >
+                        <Ionicons
+                          name={doc.icon}
+                          size={18}
+                          color={COLORS.accent}
+                        />
+                        <View style={styles.supportedDocCopy}>
+                          <Text style={styles.supportedDocText}>
+                            {doc.label}
+                          </Text>
+                          <Text style={styles.supportedDocSub}>{doc.sub}</Text>
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )}
+            </View>
+          ) : (
+            <View
+              style={[styles.cardsGrid, isDesktop && styles.cardsGridDesktop]}
+            >
+              {filteredBills.map((bill) => {
+                const isPlayingThis = playingBillId === bill.id;
+                const displayCat = bill.customCategory || bill.category;
+                return (
+                  <Pressable
+                    key={bill.id}
+                    onPress={() => onSelectBill(bill)}
+                    style={({ pressed }) => [
+                      styles.billCard,
+                      isDesktop && styles.billCardDesktop,
+                      bill.paid && styles.billCardPaid,
+                      pressed && styles.billCardPressed,
+                    ]}
+                  >
+                    <View style={styles.iconBox}>
+                      <Ionicons
+                        name={getCategoryIcon(bill.category)}
+                        size={19}
+                        color={bill.paid ? COLORS.muted : COLORS.accent}
+                      />
+                    </View>
+
+                    <View style={styles.billCenter}>
+                      <Text
+                        style={[
+                          styles.billItem,
+                          bill.paid && styles.billItemPaid,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {bill.item}
+                      </Text>
+                      <Text style={styles.billMerchant} numberOfLines={1}>
+                        {bill.merchant} · {displayCat}
+                        {bill.billType ? ` (${bill.billType})` : ""}
+                      </Text>
+
+                      {(bill.dueDate || bill.notificationId || bill.paid) && (
+                        <View style={styles.statusPillsRow}>
+                          {bill.dueDate && !bill.paid && (
+                            <View style={styles.duePill}>
+                              <Text style={styles.duePillText}>
+                                Due {formatShortDate(bill.dueDate)}
+                              </Text>
+                            </View>
+                          )}
+                          {bill.notificationId && !bill.paid && (
+                            <View style={styles.sagePill}>
+                              <Text style={styles.sagePillText}>
+                                Reminder on
+                              </Text>
+                            </View>
+                          )}
+                          {bill.paid && (
+                            <View style={styles.sagePill}>
+                              <Text style={styles.sagePillText}>Paid</Text>
+                            </View>
+                          )}
+                        </View>
+                      )}
+                    </View>
+
+                    <View style={styles.billRight}>
+                      <Text
+                        style={[
+                          styles.billAmount,
+                          bill.paid && styles.billAmountPaid,
+                        ]}
+                      >
+                        ₹{bill.amount.toLocaleString("en-IN")}
+                      </Text>
+                      <View style={styles.ghostActions}>
+                        <Pressable
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            void handlePlaySingleBill(bill);
+                          }}
+                          hitSlop={8}
+                          accessibilityLabel={`Play ${bill.item}`}
+                          style={styles.ghostIconBtn}
+                        >
+                          <Ionicons
+                            name={
+                              isPlayingThis
+                                ? "pause-circle"
+                                : "volume-medium-outline"
+                            }
+                            size={18}
+                            color={isPlayingThis ? COLORS.accent : COLORS.muted}
+                          />
+                        </Pressable>
+
+                        <Pressable
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            void onTogglePaid(bill.id);
+                          }}
+                          hitSlop={8}
+                          accessibilityLabel={`Mark ${bill.item} as paid`}
+                          style={styles.ghostIconBtn}
+                        >
+                          <Ionicons
+                            name={
+                              bill.paid
+                                ? "checkmark-circle"
+                                : "checkmark-circle-outline"
+                            }
+                            size={18}
+                            color={bill.paid ? COLORS.sage : COLORS.muted}
+                          />
+                        </Pressable>
+
+                        <Pressable
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            void handleDelete(bill.id);
+                          }}
+                          hitSlop={8}
+                          accessibilityLabel={`Delete ${bill.item}`}
+                          style={styles.ghostIconBtn}
+                        >
+                          <Ionicons
+                            name="trash-outline"
+                            size={17}
+                            color={COLORS.danger}
+                          />
+                        </Pressable>
+                      </View>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </View>
+
+        {/* PAGE 3: SMART PAYMENT REMINDERS */}
+        <View
+          style={[styles.tabSection, styles.sectionDivider]}
+          onLayout={(e) =>
+            recordSectionLayout("reminders", e.nativeEvent.layout.y)
+          }
+        >
+          <RemindersView
+            bills={bills}
+            selectedLanguage={selectedLanguage}
+            onAddBill={onAddBill}
+            onTogglePaid={onTogglePaid}
+            onUpdateBill={onUpdateBill}
+            onSelectBill={onSelectBill}
+          />
+        </View>
+
+        {/* PAGE 4: SARVAM AI PIPELINE */}
+        <View
+          style={[styles.tabSection, styles.sectionDivider]}
+          onLayout={(e) =>
+            recordSectionLayout("pipeline", e.nativeEvent.layout.y)
+          }
+        >
+          <PipelineView
+            latestBill={bills[0] ?? null}
+            selectedLanguage={selectedLanguage}
+          />
+        </View>
+
+        {/* FAQ SECTION */}
+        <View style={[styles.tabSection, styles.sectionDivider]}>
+          <FaqSection />
+        </View>
+      </ScrollView>
+
+      {/* Pinned Compact Footer Strip (44px) */}
+      {isDesktop && (
+        <View style={styles.footerShell}>
+          <View style={styles.footerInner}>
+            <Text style={styles.footerText}>
+              KagazSaathi · Sarvam Year-End Hackathon (Save More Money)
+            </Text>
+            <Text style={styles.footerMeta}>
+              {bills.length} bills · ₹{totalAmount.toLocaleString("en-IN")}{" "}
+              tracked
+            </Text>
+          </View>
+        </View>
+      )}
+
+      {/* Undo Toast on Delete */}
+      {undoItem && (
+        <View style={styles.undoContainer} pointerEvents="box-none">
+          <View style={styles.undoToast}>
+            <Text style={styles.undoText} numberOfLines={1}>
+              Removed {undoItem.item}
+            </Text>
+            <Pressable
+              onPress={() => void onUndoDelete()}
+              accessibilityLabel="Undo delete bill"
+              style={styles.undoBtn}
+            >
+              <Text style={styles.undoBtnText}>Undo</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Detached Bottom Floating Navigation Dock (mobile only) */}
+      {!isDesktop && (
+        <View style={styles.dockContainer} pointerEvents="box-none">
+          <View style={styles.floatingDock}>
+            {(
+              [
+                { key: "overview", label: "Overview", icon: "sparkles-outline" },
+                {
+                  key: "ledger",
+                  label: `Ledger (${bills.length})`,
+                  icon: "receipt-outline",
+                },
+                {
+                  key: "reminders",
+                  label: `Reminders (${upcomingCount})`,
+                  icon: "calendar-outline",
+                },
+                {
+                  key: "pipeline",
+                  label: "AI Pipeline",
+                  icon: "git-network-outline",
+                },
+              ] as const
+            ).map((tab) => {
+              const active = activeTab === tab.key;
+              return (
+                <Pressable
+                  key={tab.key}
+                  onPress={() => scrollToSection(tab.key)}
+                  style={[styles.dockItem, active && styles.dockItemActive]}
+                >
+                  <Ionicons
+                    name={tab.icon}
+                    size={15}
+                    color={active ? COLORS.accentInk : COLORS.muted}
+                  />
+                  <Text
+                    style={[
+                      styles.dockText,
+                      active && styles.dockTextActive,
+                    ]}
+                  >
+                    {tab.label}
+                  </Text>
+                </Pressable>
               );
             })}
           </View>
         </View>
       )}
 
-      {error && (
-        <View style={styles.errorCard}>
-          <Text style={styles.errorTitle}>Could not analyze bill</Text>
-          <Text style={styles.errorBody}>{error}</Text>
-          {lastAction && (
-            <Pressable
-              onPress={() => void lastAction()}
-              style={styles.retryBtn}
-            >
-              <Text style={styles.retryBtnText}>Retry</Text>
-            </Pressable>
-          )}
-        </View>
-      )}
-    </ScrollView>
+      <ManualBillModal
+        visible={showManualModal}
+        selectedLanguage={selectedLanguage}
+        onClose={() => setShowManualModal(false)}
+        onSaveBill={onAddBill}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: COLORS.bg },
+  rootWebFullHeight: {
+    minHeight: "100vh" as unknown as number,
+  },
   container: { flex: 1, backgroundColor: COLORS.bg },
-  content: { padding: 20, gap: 16, paddingBottom: 32 },
-  heroCard: {
+  canvas: {
+    paddingHorizontal: 18,
+    paddingTop: 14,
+    paddingBottom: 120,
+    gap: 16,
+  },
+  canvasDesktop: {
+    paddingHorizontal: 36,
+    paddingTop: 20,
+    paddingBottom: 48,
+    maxWidth: 1140,
+    width: "100%",
+    alignSelf: "center",
+    gap: 16,
+    flexGrow: 1,
+  },
+  stickyHeaderShell: {
+    height: 60,
+    justifyContent: "center",
+    backgroundColor: COLORS.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: "#EAE5DC",
+    zIndex: 30,
+  },
+  topBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 16,
+    paddingHorizontal: 18,
+  },
+  topBarDesktop: {
+    maxWidth: 1140,
+    width: "100%",
+    alignSelf: "center",
+    paddingHorizontal: 36,
+  },
+  tabSection: {
+    gap: 14,
+  },
+  sectionDivider: {
+    paddingTop: 28,
+    marginTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#EAE5DC",
+  },
+  footerShell: {
+    height: 44,
+    justifyContent: "center",
+    borderTopWidth: 1,
+    borderTopColor: "#EAE5DC",
+    backgroundColor: COLORS.bg,
+  },
+  footerInner: {
+    maxWidth: 1140,
+    width: "100%",
+    alignSelf: "center",
+    paddingHorizontal: 36,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  smartInsightStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    backgroundColor: COLORS.sageBg,
+    borderColor: "rgba(42, 89, 62, 0.18)",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  smartInsightText: {
+    color: COLORS.sage,
+    fontSize: 13,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+    flex: 1,
+  },
+  secondaryCard: {
     backgroundColor: COLORS.card,
-    borderColor: COLORS.cardBorder,
+    borderColor: COLORS.line,
     borderWidth: 1,
     borderRadius: 16,
-    padding: 20,
-    gap: 8,
+    padding: 18,
+    gap: 10,
+    ...SOFT_SHADOW,
+  },
+  secondaryCardHead: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  placeholderCats: { gap: 8 },
+  barFillMuted: {
+    height: "100%",
+    backgroundColor: COLORS.line,
+    borderRadius: 999,
+  },
+  mutedNote: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontFamily: FONTS.body,
+  },
+  recentHeading: { marginTop: 6 },
+  compactListRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingVertical: 7,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.line,
+  },
+  compactListInfo: { flex: 1, gap: 2 },
+  compactListTitle: {
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  compactListSub: {
+    color: COLORS.muted,
+    fontSize: 11.5,
+    fontFamily: FONTS.body,
+  },
+  miniActionsRow: { flexDirection: "row", gap: 6 },
+  miniActionBtn: {
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  miniActionText: {
+    color: COLORS.accent,
+    fontSize: 11.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  miniOpenBtn: {
+    backgroundColor: "#F7F4F1",
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  miniOpenText: {
+    color: COLORS.ink,
+    fontSize: 11.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  emptyHelperRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingVertical: 6,
+  },
+  quietAddLink: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  dropzoneBox: {
+    flex: 1,
+    minHeight: 92,
+    borderStyle: "dashed",
+    borderWidth: 1,
+    borderColor: "#EAE5DC",
+    backgroundColor: "#FAF8F5",
+    borderRadius: 12,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 6,
+    marginTop: 2,
+  },
+  dropzoneText: {
+    color: COLORS.muted,
+    fontSize: 12,
+    lineHeight: 17,
+    textAlign: "center",
+    fontFamily: FONTS.body,
+  },
+  liveTotalsBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 12,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    ...SOFT_SHADOW,
+  },
+  totalsStatGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  statCountText: {
+    color: COLORS.ink,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  statDivider: {
+    width: 1,
+    height: 14,
+    backgroundColor: "#EAE5DC",
+  },
+  statLabel: {
+    color: COLORS.muted,
+    fontSize: 13,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+  },
+  statValue: {
+    color: COLORS.ink,
+    fontWeight: "700",
+  },
+  statValueSage: {
+    color: COLORS.sage,
+    fontWeight: "700",
+  },
+  toolbarRightGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  sortSegmentedTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F7F4F1",
+    borderRadius: 999,
+    padding: 3,
+    gap: 2,
+  },
+  sortSegmentBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  sortSegmentBtnActive: {
+    backgroundColor: "#FFFFFF",
+    ...SOFT_SHADOW,
+  },
+  sortSegmentText: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  sortSegmentTextActive: {
+    color: COLORS.accent,
+    fontWeight: "700",
+  },
+  clearPaidText: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  copySummaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  copySummaryText: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  emptyLedgerCard: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#EAE5DC",
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 32,
+    alignItems: "center",
+    gap: 14,
+  },
+  emptyIconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 999,
+    backgroundColor: "#F7F4F1",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  emptyLedgerTitle: {
+    color: COLORS.ink,
+    fontSize: 18,
+    fontWeight: "700",
+    fontFamily: FONTS.display,
+  },
+  emptyActionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: 10,
+  },
+  emptyPrimaryPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+  },
+  emptyPrimaryText: {
+    color: COLORS.accentInk,
+    fontSize: 13.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  emptyOutlinePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#FFFFFF",
+    borderColor: "#EAE5DC",
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+  },
+  emptyOutlineText: {
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  supportedDocsSection: { gap: 10, marginTop: 8 },
+  supportedDocsGrid: { gap: 10 },
+  supportedDocsGridDesktop: { flexDirection: "row", gap: 12 },
+  supportedDocTile: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 14,
+  },
+  supportedDocCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  supportedDocText: {
+    color: COLORS.ink,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  supportedDocSub: {
+    color: COLORS.muted,
+    fontSize: 11.5,
+    fontFamily: FONTS.body,
+  },
+  pageBand: {
+    gap: 18,
+    paddingTop: 22,
+    paddingBottom: 28,
+  },
+  kpiGrid: {
+    gap: 10,
+  },
+  kpiGridDesktop: {
+    flexDirection: "row",
+    gap: 12,
+  },
+  kpiCard: {
+    flex: 1,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 4,
+    ...SOFT_SHADOW,
+  },
+  kpiLabel: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  kpiValue: {
+    color: COLORS.ink,
+    fontSize: 22,
+    fontWeight: "700",
+    fontFamily: FONTS.mono,
+    letterSpacing: -0.5,
+  },
+  kpiValueSage: {
+    color: COLORS.sage,
+  },
+  kpiMeta: {
+    color: COLORS.muted,
+    fontSize: 11.5,
+    fontFamily: FONTS.body,
+  },
+  brandWrap: { flexDirection: "row", alignItems: "center", gap: 10 },
+  wordmark: {
+    color: COLORS.ink,
+    fontSize: 20,
+    fontWeight: "800",
+    fontFamily: FONTS.display,
+    letterSpacing: -0.5,
+  },
+  badgePill: {
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  badgeText: {
+    color: COLORS.accent,
+    fontSize: 11,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  headerNavTabs: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 22,
+  },
+  headerNavTab: {
+    paddingVertical: 6,
+    borderBottomWidth: 2,
+    borderBottomColor: "transparent",
+  },
+  headerNavTabActive: {
+    borderBottomColor: COLORS.accent,
+  },
+  headerNavTabText: {
+    color: COLORS.muted,
+    fontSize: 13.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  headerNavTabTextActive: {
+    color: COLORS.ink,
+    fontWeight: "700",
+  },
+  langDropdownWrap: {
+    position: "relative",
+    zIndex: 30,
+  },
+  langDropdownPill: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  langDropdownText: {
+    color: COLORS.ink,
+    fontSize: 13,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  langMenu: {
+    position: "absolute",
+    top: 40,
+    right: 0,
+    minWidth: 140,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 4,
+    zIndex: 40,
+    ...SOFT_SHADOW,
+  },
+  langMenuItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  langMenuItemActive: {
+    backgroundColor: COLORS.accentSoft,
+  },
+  langMenuItemText: {
+    color: COLORS.ink,
+    fontSize: 13,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+  },
+  langMenuItemTextActive: {
+    color: COLORS.accent,
+    fontWeight: "700",
+  },
+
+  // Centered Impactful Header
+  dashboardHeader: {
+    alignItems: "center",
+    paddingTop: 20,
+    paddingBottom: 12,
+    gap: 10,
+  },
+  dashboardTitle: {
+    color: COLORS.ink,
+    fontSize: 32,
+    lineHeight: 38,
+    fontWeight: "800",
+    fontFamily: FONTS.display,
+    letterSpacing: -0.9,
+    textAlign: "center",
+  },
+  dashboardTitleDesktop: {
+    fontSize: 44,
+    lineHeight: 52,
+    letterSpacing: -1.3,
+  },
+  dashboardTitleAccent: {
+    color: COLORS.accent,
+  },
+  dashboardSubtitle: {
+    color: COLORS.muted,
+    fontSize: 14.5,
+    lineHeight: 22,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+    textAlign: "center",
+    maxWidth: 600,
+  },
+  dashboardSubtitleDesktop: {
+    fontSize: 16,
+    lineHeight: 24,
   },
   eyebrow: {
-    color: COLORS.primary,
-    fontSize: 12,
-    fontWeight: "700",
-    letterSpacing: 1,
+    color: COLORS.muted,
+    fontSize: 13,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
   },
-  title: {
-    color: COLORS.text,
-    fontSize: 24,
-    fontWeight: "700",
-    lineHeight: 30,
+
+  unifiedCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 20,
+    overflow: "hidden",
+    ...SOFT_SHADOW,
   },
-  subtitle: {
-    color: COLORS.textMuted,
-    fontSize: 14,
-    lineHeight: 20,
+  unifiedRow: {
+    flexDirection: "column",
   },
-  sectionLabel: {
-    color: COLORS.textMuted,
-    fontSize: 12,
-    fontWeight: "700",
-    textTransform: "uppercase",
-    letterSpacing: 0.8,
-    marginTop: 4,
-  },
-  chipRow: {
+  unifiedRowDesktop: {
     flexDirection: "row",
+    alignItems: "stretch",
+  },
+  unifiedCell: {
+    flex: 1,
+    padding: 24,
+    gap: 14,
+  },
+  unifiedCellLeftBorder: {
+    borderRightWidth: 1,
+    borderRightColor: COLORS.line,
+  },
+  unifiedCellBottomBorder: {
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.line,
+  },
+  unifiedHorizontalDivider: {
+    height: 1,
+    backgroundColor: COLORS.line,
+  },
+  splitGrid: { gap: 18 },
+  splitGridDesktop: { flexDirection: "row", alignItems: "stretch", gap: 22 },
+  colHalf: { flex: 1 },
+
+  // Composer Card
+  composerCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 22,
+    gap: 14,
+    ...SOFT_SHADOW,
+  },
+  composerHead: {
+    gap: 6,
+    paddingBottom: 6,
+  },
+  composerTitle: {
+    color: COLORS.ink,
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: "800",
+    fontFamily: FONTS.display,
+    letterSpacing: -0.6,
+  },
+  composerSubtitle: {
+    color: COLORS.muted,
+    fontSize: 14.5,
+    lineHeight: 21,
+    fontFamily: FONTS.body,
+  },
+  cardHeader: { gap: 2 },
+  cardTitle: {
+    color: COLORS.ink,
+    fontSize: 18,
+    fontWeight: "700",
+    fontFamily: FONTS.display,
+    letterSpacing: -0.3,
+  },
+  cardSubtitle: {
+    color: COLORS.muted,
+    fontSize: 13,
+    fontFamily: FONTS.body,
+  },
+  primaryBtnFull: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    backgroundColor: COLORS.accent,
+    borderRadius: 12,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+  },
+  primaryBtnText: {
+    color: COLORS.accentInk,
+    fontSize: 14,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  secondaryActionRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  subtleActionBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: COLORS.bg,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 8,
+  },
+  subtleActionBtnActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accent,
+  },
+  subtleActionText: {
+    color: "#1C1917",
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  secondaryBtnTextActive: { color: COLORS.accent },
+  pressedOpacity: { opacity: 0.85 },
+  disabledBtn: { opacity: 0.5 },
+
+  pasteBox: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    gap: 10,
+  },
+  pasteInput: {
+    minHeight: 74,
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontFamily: FONTS.body,
+    textAlignVertical: "top",
+  },
+  analyzeTextBtn: {
+    alignSelf: "flex-end",
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  analyzeTextLabel: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+
+  sampleInlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    paddingTop: 4,
+  },
+  sampleLabel: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  sampleRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  samplePill: {
+    backgroundColor: COLORS.bg,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  samplePillText: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+
+  progressStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  progressText: {
+    color: COLORS.ink,
+    fontSize: 12.5,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+    flex: 1,
+  },
+  errorCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: COLORS.dangerBg,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  errorText: {
+    color: COLORS.danger,
+    fontSize: 12.5,
+    fontFamily: FONTS.body,
+    flex: 1,
+  },
+  retryLink: {
+    color: COLORS.danger,
+    fontSize: 12.5,
+    fontWeight: "700",
+    textDecorationLine: "underline",
+  },
+
+  // Preview Card
+  previewCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 24,
+    gap: 16,
+    ...SOFT_SHADOW,
+  },
+  previewTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 12,
+  },
+  editBudgetPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+  },
+  editBudgetPillText: {
+    color: COLORS.accent,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  monoMetric: {
+    color: COLORS.ink,
+    fontSize: 38,
+    fontWeight: "700",
+    fontFamily: FONTS.mono,
+    letterSpacing: 0,
+  },
+  inspectJsonLink: {
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+  },
+  inspectJsonLinkText: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+
+  metricMeta: { color: COLORS.muted, fontSize: 13, fontFamily: FONTS.body },
+  budgetBox: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 13,
+    gap: 6,
+  },
+  budgetTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  budgetLabel: {
+    color: COLORS.ink,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  underlineLink: {
+    color: COLORS.accent,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+    textDecorationLine: "underline",
+  },
+  budgetEditRow: { flexDirection: "row", gap: 8, alignItems: "center" },
+  budgetInput: {
+    flex: 1,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    color: COLORS.ink,
+    fontSize: 13,
+  },
+  budgetSaveBtn: {
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  budgetSaveText: {
+    color: COLORS.accentInk,
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  budgetFill: {
+    height: "100%",
+    backgroundColor: COLORS.sage,
+    borderRadius: 999,
+  },
+  budgetFillWarn: { backgroundColor: COLORS.danger },
+  budgetSub: { color: COLORS.muted, fontSize: 12, fontFamily: FONTS.body },
+
+  breakdownBox: { gap: 7 },
+  barRow: { gap: 4 },
+  barLabelRow: { flexDirection: "row", justifyContent: "space-between" },
+  barCategory: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  barAmount: {
+    color: COLORS.ink,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.mono,
+  },
+  barTrack: {
+    height: 5,
+    backgroundColor: COLORS.surface,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  barFill: {
+    height: "100%",
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+  },
+
+  playerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     flexWrap: "wrap",
     gap: 8,
   },
-  chip: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.cardBorder,
+  listenBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+  },
+  listenBtnText: {
+    color: COLORS.accentInk,
+    fontSize: 13.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  copyBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.surface,
+    borderRadius: 999,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+  },
+  copyBtnText: {
+    color: COLORS.ink,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+
+  quoteStrip: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
     borderWidth: 1,
+    borderRadius: 12,
+    padding: 13,
+  },
+  quoteText: {
+    color: COLORS.ink,
+    fontSize: 13.5,
+    lineHeight: 21,
+    fontFamily: FONTS.body,
+  },
+  quotePlaceholder: {
+    color: COLORS.muted,
+    fontSize: 13,
+    lineHeight: 19,
+    fontFamily: FONTS.body,
+  },
+
+  // Sections (hairline-1px divider)
+  sectionBlock: {
+    gap: 16,
+    paddingTop: 28,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.line,
+  },
+  ledgerToolbar: {
+    gap: 10,
+  },
+  ledgerToolbarDesktop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 14,
+  },
+  filterScrollDesktop: {
+    flexShrink: 1,
+  },
+  sectionHeading: {
+    color: COLORS.ink,
+    fontSize: 24,
+    fontWeight: "800",
+    fontFamily: FONTS.display,
+    letterSpacing: -0.5,
+    marginTop: 2,
+  },
+  searchWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingLeft: 14,
+    paddingRight: 16,
+    paddingVertical: 8,
+    minWidth: 220,
+  },
+  searchInput: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontFamily: FONTS.body,
+    paddingVertical: 0,
+  },
+  filterRow: { gap: 7, alignItems: "center" },
+  filterPill: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  filterPillActive: { backgroundColor: COLORS.accent },
+  filterPillText: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  filterPillTextActive: { color: COLORS.accentInk },
+  sortActionRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  sortGroup: { flexDirection: "row", alignItems: "center", gap: 8 },
+  sortDot: { color: COLORS.muted, fontSize: 12 },
+  sortLabel: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+  },
+  sortLabelActive: { color: COLORS.ink, fontWeight: "700" },
+
+  // Templates & Ledger Cards
+  templatesWrap: { gap: 14, marginTop: 16, paddingBottom: 64 },
+  templatesIntro: {
+    color: COLORS.muted,
+    fontSize: 13.5,
+    fontWeight: "500",
+    fontFamily: FONTS.body,
+  },
+  cardsGrid: { gap: 12 },
+  cardsGridDesktop: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 14,
+  },
+  templateCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    ...SOFT_SHADOW,
+  },
+  tplDueNote: {
+    color: COLORS.accent,
+    fontSize: 11.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+    marginTop: 2,
+  },
+  tplRight: { alignItems: "flex-end", gap: 6 },
+  useTemplateBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  useTemplateText: {
+    color: COLORS.accentInk,
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+
+  billCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    ...SOFT_SHADOW,
+  },
+  billCardDesktop: { width: "49%" },
+  billCardPaid: { opacity: 0.65 },
+  billCardPressed: { borderColor: COLORS.accent },
+  iconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: COLORS.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  billCenter: { flex: 1, gap: 2 },
+  billItem: {
+    color: COLORS.ink,
+    fontSize: 15.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  billItemPaid: { textDecorationLine: "line-through", color: COLORS.muted },
+  billMerchant: {
+    color: COLORS.muted,
+    fontSize: 13,
+    fontFamily: FONTS.body,
+  },
+  statusPillsRow: { flexDirection: "row", gap: 6, marginTop: 4 },
+  duePill: {
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  duePillText: {
+    color: COLORS.accent,
+    fontSize: 11,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  sagePill: {
+    backgroundColor: COLORS.sageBg,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  sagePillText: {
+    color: COLORS.sage,
+    fontSize: 11,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  billRight: { alignItems: "flex-end", gap: 5 },
+  billAmount: {
+    color: COLORS.ink,
+    fontSize: 17,
+    fontWeight: "700",
+    fontFamily: FONTS.mono,
+  },
+  billAmountPaid: { color: COLORS.muted },
+  ghostActions: { flexDirection: "row", alignItems: "center", gap: 4 },
+  ghostIconBtn: { padding: 4 },
+
+  footer: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 12,
+    paddingTop: 20,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.line,
+  },
+  footerText: { color: COLORS.muted, fontSize: 12.5, fontFamily: FONTS.body },
+  footerMeta: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontFamily: FONTS.mono,
+  },
+
+  // Bottom Floating Dock (56px)
+  dockContainer: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 18,
+    alignItems: "center",
+    paddingHorizontal: 14,
+  },
+  floatingDock: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    padding: 5,
+    gap: 4,
+    ...SOFT_SHADOW,
+  },
+  dockItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+    borderRadius: 999,
+  },
+  dockItemActive: { backgroundColor: COLORS.accent },
+  dockText: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  dockTextActive: { color: COLORS.accentInk, fontWeight: "700" },
+
+  // Reliability & UX Banners
+  offlineBanner: {
+    backgroundColor: COLORS.dangerBg,
+    borderColor: "rgba(180, 35, 24, 0.22)",
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  offlineTextWrap: { flex: 1, gap: 2 },
+  offlineTitle: {
+    color: COLORS.danger,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  offlineSub: {
+    color: COLORS.muted,
+    fontSize: 12,
+    fontFamily: FONTS.mono,
+  },
+  offlineRetryBtn: {
+    backgroundColor: COLORS.danger,
     borderRadius: 999,
     paddingHorizontal: 14,
     paddingVertical: 8,
   },
-  chipActive: {
-    backgroundColor: "rgba(249, 115, 22, 0.18)",
-    borderColor: COLORS.primary,
+  offlineRetryText: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
   },
-  chipText: { color: COLORS.textMuted, fontSize: 13.5, fontWeight: "600" },
-  chipTextActive: { color: COLORS.hindiText },
-  actionsCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.cardBorder,
+
+  duplicateBanner: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: "rgba(109, 40, 73, 0.25)",
     borderWidth: 1,
-    borderRadius: 16,
-    padding: 18,
-    gap: 12,
-  },
-  primaryBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 12,
-    paddingVertical: 15,
-    alignItems: "center",
-  },
-  primaryBtnPressed: { backgroundColor: COLORS.primaryPressed },
-  primaryBtnText: { color: "#fff", fontSize: 16, fontWeight: "700" },
-  secondaryBtn: {
-    backgroundColor: COLORS.bg,
-    borderColor: COLORS.cardBorder,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: "center",
-  },
-  secondaryBtnPressed: { opacity: 0.8 },
-  secondaryBtnText: { color: COLORS.text, fontSize: 15, fontWeight: "600" },
-  disabledBtn: { opacity: 0.55 },
-  dividerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    marginVertical: 2,
-  },
-  dividerLine: { flex: 1, height: 1, backgroundColor: COLORS.cardBorder },
-  dividerText: { color: COLORS.textMuted, fontSize: 11, fontWeight: "700" },
-  sampleBtn: {
-    backgroundColor: "rgba(253, 230, 138, 0.08)",
-    borderColor: "rgba(253, 230, 138, 0.35)",
-    borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 14,
     padding: 14,
+    gap: 10,
+  },
+  duplicateText: {
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+  duplicateActions: { flexDirection: "row", gap: 8 },
+  duplicateAddBtn: {
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  duplicateAddText: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  duplicateDismissBtn: {
+    backgroundColor: COLORS.card,
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  duplicateDismissText: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+
+  insightsBox: {
+    backgroundColor: COLORS.sageBg,
+    borderRadius: 12,
+    padding: 11,
     gap: 4,
   },
-  sampleBtnTitle: { color: COLORS.hindiText, fontSize: 15, fontWeight: "700" },
-  sampleBtnSub: { color: COLORS.textMuted, fontSize: 12.5 },
-  statusCard: {
-    backgroundColor: COLORS.card,
-    borderColor: COLORS.primary,
-    borderWidth: 1,
-    borderRadius: 14,
-    padding: 16,
+  riskCallout: {
+    color: COLORS.danger,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  spikeCallout: {
+    color: COLORS.sage,
+    fontSize: 12.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
+
+  playingPulseDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    backgroundColor: "#A7F3D0",
+  },
+  paceGroup: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 12,
+    backgroundColor: COLORS.surface,
+    borderRadius: 999,
+    padding: 3,
+    gap: 2,
   },
-  statusTextWrap: { flex: 1, gap: 6 },
-  stepText: { color: COLORS.textMuted, fontSize: 13.5 },
-  stepTextActive: { color: COLORS.text, fontWeight: "700" },
-  stepTextDone: { color: COLORS.success },
-  errorCard: {
-    backgroundColor: COLORS.dangerBg,
-    borderColor: COLORS.danger,
-    borderWidth: 1,
-    borderRadius: 14,
-    padding: 16,
-    gap: 6,
+  paceBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
   },
-  errorTitle: { color: "#fecaca", fontSize: 15, fontWeight: "700" },
-  errorBody: { color: "#fee2e2", fontSize: 13.5 },
-  retryBtn: {
-    alignSelf: "flex-start",
-    marginTop: 6,
-    backgroundColor: COLORS.danger,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 8,
+  paceBtnActive: {
+    backgroundColor: COLORS.card,
   },
-  retryBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
+  paceText: {
+    color: COLORS.muted,
+    fontSize: 11.5,
+    fontWeight: "600",
+    fontFamily: FONTS.mono,
+  },
+  paceTextActive: {
+    color: COLORS.accent,
+    fontWeight: "700",
+  },
+
+  undoContainer: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 78,
+    alignItems: "center",
+    paddingHorizontal: 16,
+  },
+  undoToast: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    backgroundColor: COLORS.ink,
+    borderRadius: 999,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    ...SOFT_SHADOW,
+  },
+  undoText: {
+    color: COLORS.accentInk,
+    fontSize: 13,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+    maxWidth: 220,
+  },
+  undoBtn: {
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  undoBtnText: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
 });

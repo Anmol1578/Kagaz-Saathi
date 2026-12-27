@@ -1,17 +1,25 @@
 import cors from "cors";
 import dotenv from "dotenv";
-import express, { type Request, type Response } from "express";
+import express, {
+  type NextFunction,
+  type Request,
+  type Response,
+} from "express";
 import multer from "multer";
 import {
   analyzeBillWithSarvam105B,
+  buildExpenseSummary,
   extractDocumentText,
-  SAMPLE_ELECTRICITY_BILL,
+  getSampleBill,
+  isSampleId,
   streamSpeechWithBulbul,
   translateSummaryWithMayura,
 } from "./services/sarvam.js";
 import {
   SUPPORTED_LANGUAGES,
   type AnalyzeResponse,
+  type Bill,
+  type ExpenseSummaryResponse,
   type SupportedLanguage,
 } from "./types.js";
 
@@ -19,15 +27,67 @@ dotenv.config();
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
+
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+]);
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_MIME_TYPES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(
+        new Error(
+          `Unsupported file type (${file.mimetype}). Please upload a JPG, PNG, WebP image, or PDF.`,
+        ),
+      );
+    }
+  },
 });
 
-// In-memory audio cache keyed by `${lang}:${speaker}:${text}`
+// Bounded LRU audio cache keyed by `${lang}:${speaker}:${pace}:${text}`
+const MAX_AUDIO_CACHE_SIZE = 75;
 const audioCache = new Map<string, Buffer>();
+let cacheHits = 0;
+let cacheMisses = 0;
 
-app.use(cors());
+function getCachedAudio(key: string): Buffer | undefined {
+  const hit = audioCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU position
+  audioCache.delete(key);
+  audioCache.set(key, hit);
+  return hit;
+}
+
+function setCachedAudio(key: string, buffer: Buffer): void {
+  if (audioCache.has(key)) {
+    audioCache.delete(key);
+  } else if (audioCache.size >= MAX_AUDIO_CACHE_SIZE) {
+    const oldestKey = audioCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      audioCache.delete(oldestKey);
+    }
+  }
+  audioCache.set(key, buffer);
+}
+
+const allowedOriginsRaw = process.env.ALLOWED_ORIGINS?.trim();
+const allowedOrigins = allowedOriginsRaw
+  ? allowedOriginsRaw.split(",").map((o) => o.trim()).filter(Boolean)
+  : null;
+
+app.use(
+  cors({
+    origin: allowedOrigins && allowedOrigins.length > 0 ? allowedOrigins : true,
+  }),
+);
 app.use(express.json({ limit: "2mb" }));
 
 function normalizeLanguage(value: unknown): SupportedLanguage {
@@ -40,57 +100,114 @@ function normalizeLanguage(value: unknown): SupportedLanguage {
   return "hi-IN";
 }
 
+app.get("/", (_req: Request, res: Response) => {
+  res.json({
+    service: "KagazSaathi API",
+    status: "ok",
+    endpoints: [
+      "GET /api/health",
+      "POST /api/analyze",
+      "POST /api/expense-summary",
+      "GET /api/speak",
+    ],
+    uiHint: "Start the Expo Web app with: cd mobile && npx expo start --web",
+  });
+});
+
 app.get("/api/health", (_req: Request, res: Response) => {
   res.json({
     status: "ok",
     cachedClips: audioCache.size,
+    maxCacheSize: MAX_AUDIO_CACHE_SIZE,
+    cacheHits,
+    cacheMisses,
   });
 });
 
 app.post(
   "/api/analyze",
-  upload.single("file"),
+  (req: Request, res: Response, next: NextFunction) => {
+    upload.single("file")(req, res, (err: unknown) => {
+      if (err instanceof multer.MulterError) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          res.status(400).json({
+            error: "File is too large. Maximum allowed size is 10 MB.",
+          });
+          return;
+        }
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      next();
+    });
+  },
   async (req: Request, res: Response) => {
     try {
       const targetLanguage = normalizeLanguage(
         req.body?.targetLanguage ?? req.query?.targetLanguage,
       );
 
+      const sampleIdParam = req.body?.sampleId ?? req.query?.sampleId;
+      if (isSampleId(sampleIdParam)) {
+        const sample = getSampleBill(sampleIdParam);
+        const localized = await translateSummaryWithMayura(
+          sample.hindiLine,
+          targetLanguage,
+        );
+        const payload: AnalyzeResponse = {
+          ...sample,
+          hindiLine: localized.text,
+          targetLanguage,
+          extractedText: `${sample.merchant} - ${sample.item} - ₹${sample.amount}`,
+          pipelineMode: "fallback",
+          translationFallback: localized.translationFallback,
+        };
+        res.json(payload);
+        return;
+      }
+
       let extractedText = "";
-      let ocrFallback = false;
+      let ocrUsed = false;
 
       if (req.file) {
-        const ocrResult = await extractDocumentText(
+        extractedText = await extractDocumentText(
           req.file.buffer,
           req.file.originalname,
           req.file.mimetype,
         );
-        extractedText = ocrResult.text;
-        ocrFallback = ocrResult.usedFallback;
+        ocrUsed = true;
       } else if (
         typeof req.body?.rawText === "string" &&
         req.body.rawText.trim()
       ) {
         extractedText = req.body.rawText.trim();
       } else {
-        extractedText = SAMPLE_ELECTRICITY_BILL;
-        ocrFallback = true;
+        res.status(400).json({
+          error:
+            "Please upload a JPG/PNG/WebP/PDF file, provide rawText, or specify sampleId (electricity, grocery, pharmacy).",
+        });
+        return;
       }
 
-      const { analysis, usedFallback: llmFallback } =
+      const { bill, usedFallback: llmFallback } =
         await analyzeBillWithSarvam105B(extractedText);
 
-      const localizedSummary = await translateSummaryWithMayura(
-        analysis.hindiSummary,
+      const localized = await translateSummaryWithMayura(
+        bill.hindiLine,
         targetLanguage,
       );
 
       const payload: AnalyzeResponse = {
-        ...analysis,
-        hindiSummary: localizedSummary,
+        ...bill,
+        hindiLine: localized.text,
         targetLanguage,
         extractedText,
-        pipelineMode: ocrFallback || llmFallback ? "fallback" : "live",
+        pipelineMode: llmFallback && !ocrUsed ? "fallback" : "live",
+        translationFallback: localized.translationFallback,
       };
 
       res.json(payload);
@@ -102,30 +219,72 @@ app.post(
   },
 );
 
+app.post("/api/expense-summary", async (req: Request, res: Response) => {
+  try {
+    const bills = Array.isArray(req.body?.bills)
+      ? (req.body.bills as Bill[])
+      : [];
+    const targetLanguage = normalizeLanguage(req.body?.targetLanguage);
+
+    const { totalAmount, count, summaryText } = buildExpenseSummary(bills);
+    const localized = await translateSummaryWithMayura(
+      summaryText,
+      targetLanguage,
+    );
+
+    const payload: ExpenseSummaryResponse = {
+      totalAmount,
+      count,
+      summaryText: localized.text,
+      translationFallback: localized.translationFallback,
+    };
+
+    res.json(payload);
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Failed to generate expense summary";
+    res.status(500).json({ error: message });
+  }
+});
+
 app.get("/api/speak", async (req: Request, res: Response) => {
   const textParam = req.query.text;
   const text =
     typeof textParam === "string" && textParam.trim()
       ? textParam.trim()
-      : "नमस्ते! आपका बिजली का bill 4,200 रुपये है।";
+      : "Namaste! Abhi koi bill add nahi hua hai.";
   const lang = normalizeLanguage(req.query.lang);
   const speakerParam = req.query.speaker;
   const speaker =
     typeof speakerParam === "string" && speakerParam.trim()
       ? speakerParam.trim()
       : "aparna_hi_customer";
+  const paceParam = Number(req.query.pace);
+  const pace =
+    Number.isFinite(paceParam) && paceParam >= 0.5 && paceParam <= 2.0
+      ? Number(paceParam.toFixed(2))
+      : 0.98;
 
-  const cacheKey = `${lang}:${speaker}:${text}`;
-  const cached = audioCache.get(cacheKey);
+  const cacheKey = `${lang}:${speaker}:${pace}:${text}`;
+  const cached = getCachedAudio(cacheKey);
   if (cached) {
+    cacheHits += 1;
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("X-Cache", "HIT");
     res.send(cached);
     return;
   }
 
+  cacheMisses += 1;
   try {
-    const sarvamResponse = await streamSpeechWithBulbul(text, lang, speaker);
+    const sarvamResponse = await streamSpeechWithBulbul(
+      text,
+      lang,
+      speaker,
+      pace,
+    );
     if (!sarvamResponse.ok || !sarvamResponse.body) {
       const errText = await sarvamResponse.text();
       res.status(sarvamResponse.status || 502).send(errText);
@@ -147,7 +306,7 @@ app.get("/api/speak", async (req: Request, res: Response) => {
     }
 
     res.end();
-    audioCache.set(cacheKey, Buffer.concat(chunks));
+    setCachedAudio(cacheKey, Buffer.concat(chunks));
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "TTS streaming failed";

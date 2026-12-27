@@ -5,48 +5,76 @@ export type SupportedLanguage =
   | "bn-IN"
   | "mr-IN";
 
+export type BillCategory =
+  | "Utility"
+  | "Grocery"
+  | "Medical"
+  | "Shopping"
+  | "Rent"
+  | "Other";
+
+export const FILTER_CATEGORIES: ReadonlyArray<"All" | BillCategory> = [
+  "All",
+  "Utility",
+  "Grocery",
+  "Medical",
+  "Shopping",
+  "Rent",
+  "Other",
+];
+
+export type SampleId = "electricity" | "grocery" | "pharmacy";
+export type SortOption = "newest" | "highest" | "dueSoon";
+
 export interface LanguageOption {
   code: SupportedLanguage;
+  shortCode: "HI" | "TA" | "TE" | "BN" | "MR";
   label: string;
   speaker: string;
 }
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
-  { code: "hi-IN", label: "Hindi", speaker: "aparna_hi_customer" },
-  { code: "ta-IN", label: "Tamil", speaker: "anushka" },
-  { code: "te-IN", label: "Telugu", speaker: "anushka" },
-  { code: "bn-IN", label: "Bengali", speaker: "anushka" },
-  { code: "mr-IN", label: "Marathi", speaker: "aparna_hi_customer" },
+  { code: "hi-IN", shortCode: "HI", label: "Hindi", speaker: "aparna_hi_customer" },
+  { code: "ta-IN", shortCode: "TA", label: "Tamil", speaker: "anushka" },
+  { code: "te-IN", shortCode: "TE", label: "Telugu", speaker: "anushka" },
+  { code: "bn-IN", shortCode: "BN", label: "Bengali", speaker: "anushka" },
+  { code: "mr-IN", shortCode: "MR", label: "Marathi", speaker: "aparna_hi_customer" },
 ];
 
-export interface BillAnalysis {
-  issuer: string;
-  consumerNo: string | null;
+export const SAMPLE_CHIPS: Array<{
+  id: SampleId;
+  name: string;
+  amountLabel: string;
+}> = [
+  { id: "electricity", name: "Electricity", amountLabel: "₹4,200" },
+  { id: "grocery", name: "Grocery", amountLabel: "₹1,250" },
+  { id: "pharmacy", name: "Pharmacy", amountLabel: "₹680" },
+];
+
+export interface Bill {
+  id: string;
+  merchant: string;
+  item: string;
+  category: BillCategory;
+  customCategory?: string;
+  billType?: string;
+  amount: number;
   previousArrears: number | null;
   currentCharges: number | null;
-  totalPayable: number;
-  dueDate: string;
-  reminderDate: string;
-  latePenalty: string;
-  hindiSummary: string;
+  dueDate: string | null;
+  latePenalty: string | null;
+  hindiLine: string;
   targetLanguage: SupportedLanguage;
   extractedText?: string;
   pipelineMode?: "live" | "fallback";
-}
-
-export interface SavedBill extends BillAnalysis {
-  id: string;
-  paid: boolean;
-  savedAt: string;
+  addedAt: string;
+  paid?: boolean;
+  reminderAt?: string | null;
   notificationId?: string | null;
 }
 
-export const SAMPLE_ELECTRICITY_BILL_TEXT = `UTTAR PRADESH ELECTRICITY BOARD
-FINAL DISCONNECTION NOTICE
-Consumer No: UP-8849201
-Previous Arrears: Rs. 1,200.00
-Current Charges: Rs. 3,000.00
-Total Payable: Rs. 4,200.00
-Due Date: 2027-01-05
-Late Penalty: 5% late surcharge applies after due date.
-Non-payment may result in disconnection without further notice.`;
+export interface ExpenseSummaryResponse {
+  totalAmount: number;
+  count: number;
+  summaryText: string;
+}

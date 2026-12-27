@@ -1,152 +1,193 @@
 import { StatusBar } from "expo-status-bar";
-import React, { useEffect, useState } from "react";
-import { Pressable, SafeAreaView, StyleSheet, Text, View } from "react-native";
-import { COLORS } from "./src/constants/theme";
-import { BreakdownScreen } from "./src/screens/BreakdownScreen";
+import React, { useEffect, useRef, useState } from "react";
+import { Platform, SafeAreaView, StyleSheet } from "react-native";
+import { BillDetailModal } from "./src/components/BillDetailModal";
+import { COLORS, MANROPE_FONTS_URL } from "./src/constants/theme";
 import { HomeScreen } from "./src/screens/HomeScreen";
-import { RemindersScreen } from "./src/screens/RemindersScreen";
 import {
-  loadSavedBills,
-  saveBillReminder,
-  toggleBillPaid,
+  addBillToLedger,
+  clearPaidBillsFromLedger,
+  DEFAULT_PREFERENCES,
+  findDuplicateBill,
+  loadBills,
+  loadPreferences,
+  removeBillFromLedger,
+  saveBills,
+  savePreferences,
+  toggleBillPaidInLedger,
+  updateBillInLedger,
+  type PlaybackPace,
+  type UserPreferences,
 } from "./src/services/storage";
-import type {
-  BillAnalysis,
-  SavedBill,
-  SupportedLanguage,
-} from "./src/types/bill";
-
-type TabKey = "scan" | "breakdown" | "reminders";
+import type { Bill, SortOption, SupportedLanguage } from "./src/types/bill";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>("scan");
-  const [selectedLanguage, setSelectedLanguage] =
-    useState<SupportedLanguage>("hi-IN");
-  const [currentBill, setCurrentBill] = useState<BillAnalysis | null>(null);
-  const [savedBills, setSavedBills] = useState<SavedBill[]>([]);
+  const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFERENCES);
+  const [bills, setBills] = useState<Bill[]>([]);
+  const [selectedBill, setSelectedBill] = useState<Bill | null>(null);
+  const [startInEditMode, setStartInEditMode] = useState(false);
+
+  const [pendingDuplicate, setPendingDuplicate] = useState<Bill | null>(null);
+  const [undoItem, setUndoItem] = useState<Bill | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    void loadSavedBills().then(setSavedBills);
+    void loadBills().then(setBills);
+    void loadPreferences().then(setPrefs);
+
+    if (Platform.OS === "web" && typeof document !== "undefined") {
+      const existing = document.getElementById("kagazsaathi-fonts");
+      if (existing) existing.remove();
+      const link = document.createElement("link");
+      link.id = "kagazsaathi-fonts";
+      link.rel = "stylesheet";
+      link.href = MANROPE_FONTS_URL;
+      document.head.appendChild(link);
+      document.title = "KagazSaathi — Voice-First Bill & Expense Workspace";
+    }
+
+    return () => {
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    };
   }, []);
 
-  function handleAnalysisComplete(analysis: BillAnalysis) {
-    setCurrentBill(analysis);
-    setActiveTab("breakdown");
+  function updatePrefs(patch: Partial<UserPreferences>) {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      void savePreferences(next);
+      return next;
+    });
   }
 
-  async function handleSaveReminder(
-    bill: BillAnalysis,
-    notificationId: string | null,
-  ) {
-    const updated = await saveBillReminder(bill, notificationId);
-    setSavedBills(updated);
+  async function handleAddBill(bill: Bill, force = false) {
+    if (!force && findDuplicateBill(bills, bill)) {
+      setPendingDuplicate(bill);
+      return;
+    }
+    setPendingDuplicate(null);
+    const updated = await addBillToLedger(bill);
+    setBills(updated);
+  }
+
+  async function handleConfirmDuplicate() {
+    if (!pendingDuplicate) return;
+    const uniqueBill: Bill = {
+      ...pendingDuplicate,
+      id: `${pendingDuplicate.id}-${Date.now().toString().slice(-4)}`,
+    };
+    setPendingDuplicate(null);
+    const updated = await addBillToLedger(uniqueBill);
+    setBills(updated);
+  }
+
+  async function handleDeleteBill(id: string): Promise<Bill[]> {
+    const target = bills.find((b) => b.id === id) ?? null;
+    const updated = await removeBillFromLedger(id);
+    setBills(updated);
+    if (selectedBill?.id === id) {
+      setSelectedBill(null);
+    }
+
+    if (target) {
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      setUndoItem(target);
+      undoTimerRef.current = setTimeout(() => {
+        setUndoItem(null);
+      }, 4200);
+    }
+
+    return updated;
+  }
+
+  async function handleUndoDelete() {
+    if (!undoItem) return;
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    const restored = [undoItem, ...bills.filter((b) => b.id !== undoItem.id)];
+    setUndoItem(null);
+    await saveBills(restored);
+    setBills(restored);
   }
 
   async function handleTogglePaid(id: string) {
-    const updated = await toggleBillPaid(id);
-    setSavedBills(updated);
+    const updated = await toggleBillPaidInLedger(id);
+    setBills(updated);
+    if (selectedBill?.id === id) {
+      const refreshed = updated.find((b) => b.id === id) ?? null;
+      setSelectedBill(refreshed);
+    }
+  }
+
+  async function handleClearPaid() {
+    const updated = await clearPaidBillsFromLedger();
+    setBills(updated);
+    if (selectedBill?.paid) {
+      setSelectedBill(null);
+    }
+  }
+
+  async function handleUpdateBill(updatedBill: Bill) {
+    const updated = await updateBillInLedger(updatedBill);
+    setBills(updated);
+    setSelectedBill(updatedBill);
   }
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="light" />
-      <View style={styles.header}>
-        <Text style={styles.headerTitle}>KagazSaathi</Text>
-        <Text style={styles.headerBadge}>Sarvam AI</Text>
-      </View>
-
-      <View style={styles.body}>
-        {activeTab === "scan" && (
-          <HomeScreen
-            selectedLanguage={selectedLanguage}
-            onSelectLanguage={setSelectedLanguage}
-            onAnalysisComplete={handleAnalysisComplete}
-          />
-        )}
-        {activeTab === "breakdown" && (
-          <BreakdownScreen
-            bill={currentBill}
-            onSaveReminder={handleSaveReminder}
-            onGoToScan={() => setActiveTab("scan")}
-          />
-        )}
-        {activeTab === "reminders" && (
-          <RemindersScreen
-            bills={savedBills}
-            onTogglePaid={handleTogglePaid}
-          />
-        )}
-      </View>
-
-      <View style={styles.tabBar}>
-        {(
-          [
-            { key: "scan", label: "Scan" },
-            { key: "breakdown", label: "Breakdown" },
-            {
-              key: "reminders",
-              label: `Reminders (${savedBills.filter((b) => !b.paid).length})`,
-            },
-          ] as const
-        ).map((tab) => {
-          const active = activeTab === tab.key;
-          return (
-            <Pressable
-              key={tab.key}
-              onPress={() => setActiveTab(tab.key)}
-              style={[styles.tabItem, active && styles.tabItemActive]}
-            >
-              <Text style={[styles.tabText, active && styles.tabTextActive]}>
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      <StatusBar style="dark" />
+      <HomeScreen
+        bills={bills}
+        selectedLanguage={prefs.selectedLanguage}
+        monthlyBudget={prefs.monthlyBudget}
+        sortBy={prefs.sortBy}
+        playbackPace={prefs.playbackPace}
+        pendingDuplicate={pendingDuplicate}
+        undoItem={undoItem}
+        onSelectLanguage={(selectedLanguage: SupportedLanguage) =>
+          updatePrefs({ selectedLanguage })
+        }
+        onChangeBudget={(monthlyBudget: number) =>
+          updatePrefs({ monthlyBudget })
+        }
+        onChangeSort={(sortBy: SortOption) => updatePrefs({ sortBy })}
+        onChangePace={(playbackPace: PlaybackPace) =>
+          updatePrefs({ playbackPace })
+        }
+        onAddBill={(bill) => handleAddBill(bill, false)}
+        onConfirmDuplicate={handleConfirmDuplicate}
+        onDismissDuplicate={() => setPendingDuplicate(null)}
+        onDeleteBill={handleDeleteBill}
+        onUndoDelete={handleUndoDelete}
+        onTogglePaid={handleTogglePaid}
+        onClearPaid={handleClearPaid}
+        onUpdateBill={handleUpdateBill}
+        onSelectBill={(bill) => {
+          setStartInEditMode(false);
+          setSelectedBill(bill);
+        }}
+        onEditBill={(bill) => {
+          setStartInEditMode(true);
+          setSelectedBill(bill);
+        }}
+      />
+      <BillDetailModal
+        bill={selectedBill}
+        selectedLanguage={prefs.selectedLanguage}
+        startInEditMode={startInEditMode}
+        onClose={() => {
+          setStartInEditMode(false);
+          setSelectedBill(null);
+        }}
+        onDeleteBill={handleDeleteBill}
+        onTogglePaid={handleTogglePaid}
+        onUpdateBill={handleUpdateBill}
+      />
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: COLORS.bg },
-  header: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: 20,
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.cardBorder,
-  },
-  headerTitle: { color: COLORS.text, fontSize: 22, fontWeight: "800" },
-  headerBadge: {
-    color: COLORS.primary,
-    backgroundColor: "rgba(249, 115, 22, 0.14)",
-    borderColor: "rgba(249, 115, 22, 0.35)",
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  body: { flex: 1 },
-  tabBar: {
-    flexDirection: "row",
-    borderTopWidth: 1,
-    borderTopColor: COLORS.cardBorder,
-    backgroundColor: COLORS.card,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 8,
-  },
-  tabItem: {
+  safeArea: {
     flex: 1,
-    paddingVertical: 10,
-    borderRadius: 10,
-    alignItems: "center",
+    backgroundColor: COLORS.bg,
   },
-  tabItemActive: { backgroundColor: "rgba(249, 115, 22, 0.18)" },
-  tabText: { color: COLORS.textMuted, fontSize: 13.5, fontWeight: "600" },
-  tabTextActive: { color: COLORS.primary, fontWeight: "700" },
 });

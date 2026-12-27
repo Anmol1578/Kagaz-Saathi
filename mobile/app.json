@@ -4,8 +4,8 @@
     "slug": "kagazsaathi",
     "version": "1.0.0",
     "orientation": "portrait",
-    "userInterfaceStyle": "dark",
-    "backgroundColor": "#0b1120",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FAF8F5",
     "android": {
       "package": "com.kagazsaathi.app",
       "permissions": [
@@ -24,7 +24,8 @@
           "cameraPermission": "KagazSaathi needs camera access to scan your bills and notices."
         }
       ],
-      "expo-notifications"
+      "expo-notifications",
+      "expo-font"
     ]
   }
 }
