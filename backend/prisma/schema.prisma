@@ -1,0 +1,37 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model UserBill {
+  id              String   @id @default(cuid())
+  userId          String
+  billId          String
+  merchant        String
+  item            String
+  category        String
+  customCategory  String?
+  billType        String?
+  amount          Float
+  previousArrears Float?
+  currentCharges  Float?
+  dueDate         String?
+  latePenalty     String?
+  hindiLine       String
+  targetLanguage  String?
+  extractedText   String?
+  pipelineMode    String?
+  addedAt         String
+  paid            Boolean  @default(false)
+  reminderAt      String?
+  notificationId  String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([userId, billId])
+  @@index([userId])
+}

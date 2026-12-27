@@ -1,3 +1,4 @@
+import { clerkMiddleware, getAuth } from "@clerk/express";
 import cors from "cors";
 import dotenv from "dotenv";
 import express, {
@@ -6,6 +7,11 @@ import express, {
   type Response,
 } from "express";
 import multer from "multer";
+import { z } from "zod";
+import {
+  getUserBills,
+  saveUserBills,
+} from "./services/billsStore.js";
 import {
   analyzeBillWithSarvam105B,
   askAboutBillsWithSarvam105B,
@@ -94,6 +100,38 @@ app.use(
 );
 app.use(express.json({ limit: "2mb" }));
 
+if (
+  process.env.CLERK_SECRET_KEY?.trim() &&
+  process.env.CLERK_PUBLISHABLE_KEY?.trim()
+) {
+  app.use(
+    "/api/bills",
+    clerkMiddleware({
+      secretKey: process.env.CLERK_SECRET_KEY.trim(),
+      publishableKey: process.env.CLERK_PUBLISHABLE_KEY.trim(),
+    }),
+  );
+}
+
+function getAuthenticatedUserId(req: Request, res: Response): string | null {
+  if (
+    !process.env.CLERK_SECRET_KEY?.trim() ||
+    !process.env.CLERK_PUBLISHABLE_KEY?.trim()
+  ) {
+    res.status(503).json({
+      error:
+        "Clerk is not configured on the backend (missing CLERK_SECRET_KEY or CLERK_PUBLISHABLE_KEY).",
+    });
+    return null;
+  }
+  const auth = getAuth(req);
+  if (!auth.userId) {
+    res.status(401).json({ error: "Sign in required to sync bills." });
+    return null;
+  }
+  return auth.userId;
+}
+
 function normalizeLanguage(value: unknown): SupportedLanguage {
   if (
     typeof value === "string" &&
@@ -115,6 +153,8 @@ app.get("/", (_req: Request, res: Response) => {
       "POST /api/ask",
       "POST /api/voice-expense",
       "GET /api/speak",
+      "GET /api/bills (protected)",
+      "PUT /api/bills (protected)",
     ],
     uiHint: "Start the Expo Web app with: cd mobile && npx expo start --web",
   });
@@ -403,6 +443,66 @@ app.get("/api/speak", async (req: Request, res: Response) => {
     } else {
       res.end();
     }
+  }
+});
+
+// Account-synced bills (protected by Clerk auth)
+const SyncBillSchema = z
+  .object({
+    id: z.string().min(1),
+    merchant: z.string(),
+    item: z.string(),
+    category: z.enum([
+      "Utility",
+      "Grocery",
+      "Medical",
+      "Shopping",
+      "Rent",
+      "Other",
+    ]),
+    amount: z.number().finite().nonnegative(),
+    previousArrears: z.number().nullable(),
+    currentCharges: z.number().nullable(),
+    dueDate: z.string().nullable(),
+    latePenalty: z.string().nullable(),
+    hindiLine: z.string(),
+  })
+  .passthrough();
+
+const SyncBillsBodySchema = z.object({
+  bills: z.array(SyncBillSchema),
+});
+
+app.get("/api/bills", async (req: Request, res: Response) => {
+  const userId = getAuthenticatedUserId(req, res);
+  if (!userId) return;
+  try {
+    const bills = await getUserBills(userId);
+    res.json({ bills });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to load synced bills";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.put("/api/bills", async (req: Request, res: Response) => {
+  const userId = getAuthenticatedUserId(req, res);
+  if (!userId) return;
+  const parsed = SyncBillsBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: "Invalid bills payload. Expected { bills: Bill[] }.",
+    });
+    return;
+  }
+  try {
+    const saved = await saveUserBills(userId, parsed.data.bills as Bill[]);
+    res.json({ bills: saved });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to sync bills";
+    res.status(500).json({ error: message });
   }
 });
 

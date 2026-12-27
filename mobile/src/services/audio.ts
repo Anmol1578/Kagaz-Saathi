@@ -1,7 +1,12 @@
-import { Audio } from "expo-av";
+import {
+  createAudioPlayer,
+  setAudioModeAsync,
+  type AudioPlayer,
+} from "expo-audio";
 import { Platform } from "react-native";
 
-let activeSound: Audio.Sound | null = null;
+let activePlayer: AudioPlayer | null = null;
+let activeSubscription: { remove: () => void } | null = null;
 let activeWebAudio: HTMLAudioElement | null = null;
 
 export async function stopSpeech(): Promise<void> {
@@ -16,14 +21,24 @@ export async function stopSpeech(): Promise<void> {
     }
   }
 
-  if (!activeSound) return;
+  if (activeSubscription) {
+    try {
+      activeSubscription.remove();
+    } catch {
+      // Ignore listener cleanup error
+    } finally {
+      activeSubscription = null;
+    }
+  }
+
+  if (!activePlayer) return;
   try {
-    await activeSound.stopAsync();
-    await activeSound.unloadAsync();
+    activePlayer.pause();
+    activePlayer.remove();
   } catch {
-    // Ignore cleanup errors on already-unloaded sound
+    // Ignore cleanup errors on already-released player
   } finally {
-    activeSound = null;
+    activePlayer = null;
   }
 }
 
@@ -48,20 +63,18 @@ export async function playSpeechFromUrl(
     return;
   }
 
-  await Audio.setAudioModeAsync({
-    playsInSilentModeIOS: true,
-    staysActiveInBackground: false,
+  await setAudioModeAsync({
+    playsInSilentMode: true,
+    shouldPlayInBackground: false,
   });
 
-  const { sound } = await Audio.Sound.createAsync(
-    { uri },
-    { shouldPlay: true },
-    (status) => {
-      if (status.isLoaded && status.didJustFinish) {
-        onFinished?.();
-        void stopSpeech();
-      }
-    },
-  );
-  activeSound = sound;
+  const player = createAudioPlayer({ uri });
+  activePlayer = player;
+  activeSubscription = player.addListener("playbackStatusUpdate", (status) => {
+    if (status.didJustFinish) {
+      onFinished?.();
+      void stopSpeech();
+    }
+  });
+  player.play();
 }

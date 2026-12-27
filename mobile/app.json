@@ -25,7 +25,17 @@
         }
       ],
       "expo-notifications",
-      "expo-font"
+      "expo-font",
+      "expo-secure-store",
+      "expo-asset",
+      "expo-status-bar",
+      "expo-web-browser",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "KagazSaathi uses the microphone so you can speak daily expenses in your language."
+        }
+      ]
     ]
   }
 }

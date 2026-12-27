@@ -198,3 +198,36 @@ export async function parseVoiceExpense(
     usedFallback: data.usedFallback,
   };
 }
+
+export async function fetchRemoteBills(token: string): Promise<Bill[]> {
+  const response = await fetch(`${API_BASE_URL}/api/bills`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  const data = (await response.json()) as { bills?: Bill[] };
+  return Array.isArray(data.bills) ? data.bills : [];
+}
+
+export async function syncRemoteBills(
+  bills: Bill[],
+  token: string,
+): Promise<Bill[]> {
+  const response = await fetch(`${API_BASE_URL}/api/bills`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ bills }),
+  });
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+  const data = (await response.json()) as { bills?: Bill[] };
+  return Array.isArray(data.bills) ? data.bills : bills;
+}

@@ -1,9 +1,13 @@
+import { ClerkProvider, useAuth, useUser } from "@clerk/expo";
 import { StatusBar } from "expo-status-bar";
 import React, { useEffect, useRef, useState } from "react";
 import { Platform, SafeAreaView, StyleSheet } from "react-native";
+import { AuthModal } from "./src/components/AuthModal";
 import { BillDetailModal } from "./src/components/BillDetailModal";
+import { OnboardingAuthScreen } from "./src/components/OnboardingAuthScreen";
 import { COLORS, MANROPE_FONTS_URL } from "./src/constants/theme";
 import { HomeScreen } from "./src/screens/HomeScreen";
+import { fetchRemoteBills, syncRemoteBills } from "./src/services/api";
 import {
   addBillToLedger,
   clearPaidBillsFromLedger,
@@ -19,9 +23,65 @@ import {
   type PlaybackPace,
   type UserPreferences,
 } from "./src/services/storage";
+import { tokenCache } from "./src/services/tokenCache";
 import type { Bill, SortOption, SupportedLanguage } from "./src/types/bill";
 
-export default function App() {
+const CLERK_PUBLISHABLE_KEY =
+  process.env.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim() ?? "";
+
+interface ClerkBridgeState {
+  userLabel: string | null;
+  isSignedIn: boolean;
+  getToken: () => Promise<string | null>;
+  signOut: () => Promise<void>;
+}
+
+function ClerkAuthConnector({
+  onState,
+}: {
+  onState: (state: ClerkBridgeState) => void;
+}) {
+  const { isSignedIn, getToken, signOut } = useAuth();
+  const { user } = useUser();
+
+  useEffect(() => {
+    const label = isSignedIn
+      ? user?.firstName ||
+        user?.primaryEmailAddress?.emailAddress?.split("@")[0] ||
+        "Account"
+      : null;
+
+    onState({
+      userLabel: label,
+      isSignedIn: Boolean(isSignedIn),
+      getToken: async () => {
+        try {
+          return await getToken();
+        } catch {
+          return null;
+        }
+      },
+      signOut: async () => {
+        await signOut();
+      },
+    });
+  }, [isSignedIn, user, getToken, signOut, onState]);
+
+  return null;
+}
+
+function mergeBillsById(localBills: Bill[], remoteBills: Bill[]): Bill[] {
+  const map = new Map<string, Bill>();
+  for (const b of remoteBills) map.set(b.id, b);
+  for (const b of localBills) {
+    if (!map.has(b.id)) map.set(b.id, b);
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime(),
+  );
+}
+
+function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [bills, setBills] = useState<Bill[]>([]);
   const [selectedBill, setSelectedBill] = useState<Bill | null>(null);
@@ -30,6 +90,18 @@ export default function App() {
   const [pendingDuplicate, setPendingDuplicate] = useState<Bill | null>(null);
   const [undoItem, setUndoItem] = useState<Bill | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [enteredWorkspace, setEnteredWorkspace] = useState(false);
+  const [isSyncingAccount, setIsSyncingAccount] = useState(false);
+  const [authState, setAuthState] = useState<ClerkBridgeState>({
+    userLabel: null,
+    isSignedIn: false,
+    getToken: async () => null,
+    signOut: async () => {},
+  });
+  const hasSyncedUserRef = useRef(false);
+  const syncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     void loadBills().then(setBills);
@@ -48,8 +120,63 @@ export default function App() {
 
     return () => {
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      if (syncDebounceRef.current) clearTimeout(syncDebounceRef.current);
     };
   }, []);
+
+  // On sign-in: fetch remote bills, merge with local AsyncStorage bills, and save back to both
+  useEffect(() => {
+    if (!authState.isSignedIn) {
+      hasSyncedUserRef.current = false;
+      return;
+    }
+    if (hasSyncedUserRef.current) return;
+    hasSyncedUserRef.current = true;
+
+    void (async () => {
+      setIsSyncingAccount(true);
+      try {
+        const token = await authState.getToken();
+        if (!token) return;
+        const [localBills, remoteBills] = await Promise.all([
+          loadBills(),
+          fetchRemoteBills(token),
+        ]);
+        const merged = mergeBillsById(localBills, remoteBills);
+        await saveBills(merged);
+        setBills(merged);
+        await syncRemoteBills(merged, token);
+      } catch {
+        // Keep local bills working even if sync endpoint is offline
+      } finally {
+        setIsSyncingAccount(false);
+      }
+    })();
+  }, [authState]);
+
+  // While signed in, debounce-sync bills changes to PUT /api/bills (~800ms)
+  useEffect(() => {
+    if (!authState.isSignedIn || !hasSyncedUserRef.current) return;
+
+    if (syncDebounceRef.current) {
+      clearTimeout(syncDebounceRef.current);
+    }
+    syncDebounceRef.current = setTimeout(() => {
+      void (async () => {
+        try {
+          const token = await authState.getToken();
+          if (!token) return;
+          await syncRemoteBills(bills, token);
+        } catch {
+          // Non-blocking background sync
+        }
+      })();
+    }, 800);
+
+    return () => {
+      if (syncDebounceRef.current) clearTimeout(syncDebounceRef.current);
+    };
+  }, [bills, authState]);
 
   function updatePrefs(patch: Partial<UserPreferences>) {
     setPrefs((prev) => {
@@ -131,9 +258,30 @@ export default function App() {
     setSelectedBill(updatedBill);
   }
 
+  // Automatically enter workspace once signed in
+  useEffect(() => {
+    if (authState.isSignedIn) {
+      setEnteredWorkspace(true);
+    }
+  }, [authState.isSignedIn]);
+
+  if (!enteredWorkspace && !authState.isSignedIn) {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <StatusBar style="dark" />
+        {clerkEnabled && <ClerkAuthConnector onState={setAuthState} />}
+        <OnboardingAuthScreen
+          clerkEnabled={clerkEnabled}
+          onContinueAsGuest={() => setEnteredWorkspace(true)}
+        />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="dark" />
+      {clerkEnabled && <ClerkAuthConnector onState={setAuthState} />}
       <HomeScreen
         bills={bills}
         selectedLanguage={prefs.selectedLanguage}
@@ -168,6 +316,10 @@ export default function App() {
           setStartInEditMode(true);
           setSelectedBill(bill);
         }}
+        userLabel={authState.userLabel}
+        isSyncingAccount={isSyncingAccount}
+        onOpenAuth={() => setShowAuthModal(true)}
+        onSignOut={authState.signOut}
       />
       <BillDetailModal
         bill={selectedBill}
@@ -181,7 +333,27 @@ export default function App() {
         onTogglePaid={handleTogglePaid}
         onUpdateBill={handleUpdateBill}
       />
+      <AuthModal
+        visible={showAuthModal}
+        clerkEnabled={clerkEnabled}
+        onClose={() => setShowAuthModal(false)}
+      />
     </SafeAreaView>
+  );
+}
+
+export default function App() {
+  if (!CLERK_PUBLISHABLE_KEY) {
+    return <AppContent clerkEnabled={false} />;
+  }
+
+  return (
+    <ClerkProvider
+      publishableKey={CLERK_PUBLISHABLE_KEY}
+      tokenCache={tokenCache}
+    >
+      <AppContent clerkEnabled={true} />
+    </ClerkProvider>
   );
 }
 

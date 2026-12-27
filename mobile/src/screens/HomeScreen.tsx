@@ -74,6 +74,10 @@ interface HomeScreenProps {
   onUpdateBill: (updated: Bill) => Promise<void>;
   onSelectBill: (bill: Bill) => void;
   onEditBill?: (bill: Bill) => void;
+  userLabel?: string | null;
+  isSyncingAccount?: boolean;
+  onOpenAuth?: () => void;
+  onSignOut?: () => Promise<void> | void;
 }
 
 const LOADING_STEPS = [
@@ -190,11 +194,15 @@ export function HomeScreen({
   onUpdateBill,
   onSelectBill,
   onEditBill,
+  userLabel,
+  isSyncingAccount,
+  onOpenAuth,
+  onSignOut,
 }: HomeScreenProps) {
   const { width } = useWindowDimensions();
   const isDesktop = width >= 768;
 
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [activeTab, setActiveTab] = useState<SectionKey>("overview");
   const [sectionOffsets, setSectionOffsets] = useState<
     Record<SectionKey, number>
@@ -567,7 +575,7 @@ export function HomeScreen({
     if (loadingSampleMonth) return;
     setLoadingSampleMonth(true);
     try {
-      const sampleIds = ["tpl-elec", "tpl-grocery", "tpl-pharmacy"];
+      const sampleIds = ["tpl-elec", "tpl-groc", "tpl-med"];
       for (const sid of sampleIds) {
         const tpl = LEDGER_TEMPLATES.find((t) => t.id === sid);
         if (!tpl) continue;
@@ -971,53 +979,88 @@ export function HomeScreen({
             </View>
           )}
 
-          <View style={styles.langDropdownWrap}>
-            <Pressable
-              disabled={isBusy}
-              onPress={() => setLangMenuOpen((prev) => !prev)}
-              accessibilityLabel="Select language"
-              style={styles.langDropdownPill}
-            >
-              <Text style={styles.langDropdownText}>
-                {activeLangOption.label} ▾
-              </Text>
-            </Pressable>
+          <View style={styles.headerRightGroup}>
+            <View style={styles.langDropdownWrap}>
+              <Pressable
+                disabled={isBusy}
+                onPress={() => setLangMenuOpen((prev) => !prev)}
+                accessibilityLabel="Select language"
+                style={styles.langDropdownPill}
+              >
+                <Text style={styles.langDropdownText}>
+                  {activeLangOption.label} ▾
+                </Text>
+              </Pressable>
 
-            {langMenuOpen && (
-              <View style={styles.langMenu}>
-                {LANGUAGE_OPTIONS.map((option) => {
-                  const active = option.code === selectedLanguage;
-                  return (
-                    <Pressable
-                      key={option.code}
-                      onPress={() => {
-                        onSelectLanguage(option.code);
-                        setLangMenuOpen(false);
-                      }}
-                      style={[
-                        styles.langMenuItem,
-                        active && styles.langMenuItemActive,
-                      ]}
-                    >
-                      <Text
+              {langMenuOpen && (
+                <View style={styles.langMenu}>
+                  {LANGUAGE_OPTIONS.map((option) => {
+                    const active = option.code === selectedLanguage;
+                    return (
+                      <Pressable
+                        key={option.code}
+                        onPress={() => {
+                          onSelectLanguage(option.code);
+                          setLangMenuOpen(false);
+                        }}
                         style={[
-                          styles.langMenuItemText,
-                          active && styles.langMenuItemTextActive,
+                          styles.langMenuItem,
+                          active && styles.langMenuItemActive,
                         ]}
                       >
-                        {option.label}
-                      </Text>
-                      {active && (
-                        <Ionicons
-                          name="checkmark"
-                          size={14}
-                          color={COLORS.accent}
-                        />
-                      )}
-                    </Pressable>
-                  );
-                })}
+                        <Text
+                          style={[
+                            styles.langMenuItemText,
+                            active && styles.langMenuItemTextActive,
+                          ]}
+                        >
+                          {option.label}
+                        </Text>
+                        {active && (
+                          <Ionicons
+                            name="checkmark"
+                            size={14}
+                            color={COLORS.accent}
+                          />
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+
+            {userLabel ? (
+              <View style={styles.accountPill}>
+                <View style={styles.accountDot} />
+                <Text style={styles.accountName} numberOfLines={1}>
+                  {isSyncingAccount ? "Syncing…" : userLabel}
+                </Text>
+                {onSignOut && (
+                  <Pressable
+                    onPress={() => void onSignOut()}
+                    accessibilityLabel="Sign out"
+                    style={styles.signOutBtn}
+                  >
+                    <Text style={styles.signOutText}>Sign out</Text>
+                  </Pressable>
+                )}
               </View>
+            ) : (
+              onOpenAuth && (
+                <Pressable
+                  onPress={onOpenAuth}
+                  accessibilityLabel="Sign in to sync bills"
+                  style={styles.signInPill}
+                >
+                  <Ionicons
+                    name="person-outline"
+                    size={13}
+                    color={COLORS.accent}
+                  />
+                  <Text style={styles.signInText}>Sign in</Text>
+                </Pressable>
+              )
             )}
           </View>
         </View>
@@ -3051,6 +3094,66 @@ const styles = StyleSheet.create({
   headerNavTabTextActive: {
     color: COLORS.ink,
     fontWeight: "700",
+  },
+  headerRightGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    zIndex: 40,
+  },
+  signInPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  signInText: {
+    color: COLORS.accent,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  accountPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingLeft: 10,
+    paddingRight: 8,
+    paddingVertical: 6,
+    maxWidth: 210,
+  },
+  accountDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    backgroundColor: COLORS.sage,
+  },
+  accountName: {
+    color: COLORS.ink,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+    maxWidth: 110,
+  },
+  signOutBtn: {
+    paddingLeft: 6,
+    borderLeftWidth: 1,
+    borderLeftColor: COLORS.line,
+  },
+  signOutText: {
+    color: COLORS.muted,
+    fontSize: 11.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
   },
   langDropdownWrap: {
     position: "relative",
