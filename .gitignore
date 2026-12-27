@@ -1,7 +1,13 @@
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 node_modules/
+**/node_modules/
+backend/dist/
+mobile/.expo/
 *.log
 .DS_Store
 Thumbs.db

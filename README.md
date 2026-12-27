@@ -1,39 +1,63 @@
-# KagazSaathi
+# Kagaz-Saathi
 
-Voice-first document explainer and action tracker for Indian families.
+Voice-first mobile app and backend API that turns dense English bills, bank notices, and utility letters into plain Hindi/regional voice explanations and scheduled payment reminders — built for the **Sarvam Year-End Hackathon (Save More Money track)**.
 
-## Problem
-Millions of Indian households receive bank notices, electricity/gas bills, insurance letters, rental agreements, and medical prescriptions in dense English or unfamiliar regional languages. Important due dates get missed, leading to late penalties or service disconnections.
+## Architecture Flow
 
-## What It Does
-KagazSaathi turns dense official notices into plain-language spoken reminders with clear amounts, deadlines, and action steps.
+```text
+Image / PDF
+  → Sarvam Vision / Document AI (OCR)
+  → Sarvam 105B (Strict JSON extraction + Hindi/Hinglish summary)
+  → Mayura Translate (hi-IN, ta-IN, te-IN, bn-IN, mr-IN)
+  → Bulbul v4 Flash (Streaming MP3 TTS with in-memory cache)
+  → Expo Notifications + AsyncStorage (Scheduled reminders & late-fee savings tracker)
+```
 
-### Current Prototype (Checkpoint 2)
-- Displays an electricity board final notice (`₹4,200.00` due `05 Jan 2027`).
-- Converts it into a plain Hindi/Hinglish explanation and reminder.
-- Streams natural Hindi speech via **Sarvam `bulbul:v4-flash`** (`/text-to-speech/stream`) directly to the browser `<audio>` player, with in-memory caching for instant replay.
+## Monorepo Structure
 
-### Planned Sarvam Pipeline
-1. **Sarvam Vision / Document AI** — Extract text, tables, and handwriting from uploaded photos/PDFs.
-2. **Sarvam 105B** — Summarize into plain-language action items and deadlines.
-3. **Mayura** — Translate into the user's preferred Indian language.
-4. **Bulbul v4 Flash** — Read the summary aloud naturally.
+- [`backend/`](./backend) — Node.js + Express + TypeScript API server (`/api/analyze`, `/api/speak`, `/api/health`)
+- [`mobile/`](./mobile) — React Native + Expo + TypeScript mobile app (Scan, Breakdown & Voice Player, Saved Reminders)
+- [`server.mjs`](./server.mjs) — Standalone Checkpoint 2 single-file web demo
 
-## Prerequisites
-- Node.js `>= 20.6.0` (uses built-in `node:http`, `fetch`, and `--env-file`)
-- A Sarvam AI API key
+## Environment Variables
 
-## Quick Start
-1. Copy `.env.example` to `.env` and add your API key:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   ```env
-   SARVAM_API_KEY=your_sarvam_api_key_here
-   ```
-2. Start the server:
-   ```powershell
-   npm start
-   ```
-   *(Or directly: `node --env-file=.env server.mjs`)*
-3. Open `http://localhost:3000` and click **Explain & Play Hindi Reminder**.
+### Backend (`backend/.env`)
+
+Copy `backend/.env.example` to `backend/.env`:
+
+```env
+SARVAM_API_KEY=your_sarvam_api_key_here
+PORT=3000
+```
+
+### Mobile (`mobile/.env`, optional)
+
+Defaults to `http://localhost:3000` (or `http://10.0.2.2:3000` on Android emulator). For a physical device on the same Wi-Fi, set:
+
+```env
+EXPO_PUBLIC_API_URL=http://<your-local-ip>:3000
+```
+
+## Setup & Run
+
+### 1. Backend API
+
+```powershell
+cd backend
+npm install
+npm run typecheck
+npm run dev
+```
+
+Verify health: `GET http://localhost:3000/api/health`
+
+### 2. Mobile App (Expo)
+
+```powershell
+cd mobile
+npm install
+npm run typecheck
+npm start
+```
+
+Open in Expo Go, Android Emulator, or iOS Simulator. Use **"Try Sample Electricity Bill"** on the Home tab for an instant end-to-end demo without a physical bill.
