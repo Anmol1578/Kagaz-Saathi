@@ -1,5 +1,8 @@
-import { useOAuth, useSignIn, useSignUp } from "@clerk/expo";
+import { useSignIn, useSignUp } from "@clerk/expo";
+import { useSSO } from "@clerk/expo/experimental";
 import { Ionicons } from "@expo/vector-icons";
+import * as AuthSession from "expo-auth-session";
+import * as WebBrowser from "expo-web-browser";
 import React, { useState } from "react";
 import {
   ActivityIndicator,
@@ -13,6 +16,8 @@ import {
   View,
 } from "react-native";
 import { COLORS, FONTS, SOFT_SHADOW } from "../constants/theme";
+
+WebBrowser.maybeCompleteAuthSession();
 
 interface AuthModalProps {
   visible: boolean;
@@ -37,7 +42,7 @@ function extractClerkError(err: unknown): string {
 function ClerkAuthForm({ onClose }: { onClose: () => void }) {
   const { signIn } = useSignIn();
   const { signUp } = useSignUp();
-  const { startOAuthFlow } = useOAuth({ strategy: "oauth_google" });
+  const { startSSOFlow } = useSSO();
 
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
@@ -50,15 +55,40 @@ function ClerkAuthForm({ onClose }: { onClose: () => void }) {
   async function handleGoogleOAuth() {
     setBusy(true);
     setError(null);
+    const redirectUrl = AuthSession.makeRedirectUri({
+      path: "oauth-native-callback",
+    });
     try {
-      const { createdSessionId, setActive } = await startOAuthFlow();
-      if (createdSessionId && setActive) {
-        await setActive({ session: createdSessionId });
+      if (Platform.OS === "android") {
+        await WebBrowser.warmUpAsync().catch(() => {});
+      }
+      const { createdSessionId, authSessionResult, signIn: ssoSignIn, signUp: ssoSignUp } =
+        await startSSOFlow({
+          strategy: "oauth_google",
+          redirectUrl,
+        });
+      if (createdSessionId) {
         onClose();
+      } else {
+        const status = ssoSignUp?.status ?? ssoSignIn?.status;
+        console.warn("Clerk Google SSO did not complete", {
+          redirectUrl,
+          authSessionResult,
+          status,
+        });
+        setError(
+          status
+            ? `Google sign-in incomplete (${status}).`
+            : `Google sign-in did not redirect back (${redirectUrl}). Ensure this URL is in Clerk Native Redirect URLs.`,
+        );
       }
     } catch (err) {
+      console.error("Clerk Google SSO error:", err);
       setError(extractClerkError(err));
     } finally {
+      if (Platform.OS === "android") {
+        void WebBrowser.coolDownAsync().catch(() => {});
+      }
       setBusy(false);
     }
   }
@@ -99,6 +129,10 @@ function ClerkAuthForm({ onClose }: { onClose: () => void }) {
     const cleanEmail = email.trim();
     if (!cleanEmail || !password) {
       setError("Please enter your email and a password.");
+      return;
+    }
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.");
       return;
     }
     setBusy(true);
@@ -184,7 +218,7 @@ function ClerkAuthForm({ onClose }: { onClose: () => void }) {
           {busy ? (
             <ActivityIndicator size="small" color={COLORS.accentInk} />
           ) : (
-            <Text style={styles.primaryBtnText}>Verify & sync bills</Text>
+            <Text style={styles.primaryBtnText}>Verify & continue</Text>
           )}
         </Pressable>
 

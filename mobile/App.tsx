@@ -1,8 +1,15 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ClerkProvider, useAuth, useUser } from "@clerk/expo";
 import { StatusBar } from "expo-status-bar";
+import * as WebBrowser from "expo-web-browser";
 import React, { useEffect, useRef, useState } from "react";
-import { Platform, SafeAreaView, StyleSheet } from "react-native";
+import {
+  ActivityIndicator,
+  Platform,
+  SafeAreaView,
+  StyleSheet,
+  View,
+} from "react-native";
 import { AuthModal } from "./src/components/AuthModal";
 import { BillDetailModal } from "./src/components/BillDetailModal";
 import { OnboardingAuthScreen } from "./src/components/OnboardingAuthScreen";
@@ -27,10 +34,13 @@ import {
 import { tokenCache } from "./src/services/tokenCache";
 import type { Bill, SortOption, SupportedLanguage } from "./src/types/bill";
 
+WebBrowser.maybeCompleteAuthSession();
+
 const CLERK_PUBLISHABLE_KEY =
   process.env.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim() ?? "";
 
 interface ClerkBridgeState {
+  isLoaded: boolean;
   userLabel: string | null;
   isSignedIn: boolean;
   getToken: () => Promise<string | null>;
@@ -42,7 +52,7 @@ function ClerkAuthConnector({
 }: {
   onState: (state: ClerkBridgeState) => void;
 }) {
-  const { isSignedIn, getToken, signOut } = useAuth();
+  const { isLoaded, isSignedIn, getToken, signOut } = useAuth();
   const { user } = useUser();
 
   useEffect(() => {
@@ -53,6 +63,7 @@ function ClerkAuthConnector({
       : null;
 
     onState({
+      isLoaded: Boolean(isLoaded),
       userLabel: label,
       isSignedIn: Boolean(isSignedIn),
       getToken: async () => {
@@ -66,7 +77,7 @@ function ClerkAuthConnector({
         await signOut();
       },
     });
-  }, [isSignedIn, user, getToken, signOut, onState]);
+  }, [isLoaded, isSignedIn, user, getToken, signOut, onState]);
 
   return null;
 }
@@ -82,9 +93,25 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [enteredWorkspace, setEnteredWorkspace] = useState(false);
+  const [enteredWorkspace, setEnteredWorkspace] = useState(() => {
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      try {
+        return (
+          window.localStorage.getItem("kagazsaathi_entered_workspace") === "1" ||
+          window.localStorage.getItem("kagazsaathi_session_mode") === "account"
+        );
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  });
+  const [bootReady, setBootReady] = useState(
+    () => Platform.OS === "web" && typeof window !== "undefined",
+  );
   const [isSyncingAccount, setIsSyncingAccount] = useState(false);
   const [authState, setAuthState] = useState<ClerkBridgeState>({
+    isLoaded: !clerkEnabled,
     userLabel: null,
     isSignedIn: false,
     getToken: async () => null,
@@ -95,15 +122,18 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
 
   useEffect(() => {
     void (async () => {
-      const mode = await AsyncStorage.getItem("kagazsaathi_session_mode");
-      if (mode === "account") {
-        // Clear leftover signed-in bills if the user is no longer signed in
-        await saveBills([]);
-        setBills([]);
-        await AsyncStorage.setItem("kagazsaathi_session_mode", "guest");
-      } else {
-        const loaded = await loadBills();
-        setBills(loaded);
+      try {
+        const [savedEntered, savedMode, loadedBills] = await Promise.all([
+          AsyncStorage.getItem("kagazsaathi_entered_workspace"),
+          AsyncStorage.getItem("kagazsaathi_session_mode"),
+          loadBills(),
+        ]);
+        if (savedEntered === "1" || savedMode === "account") {
+          setEnteredWorkspace(true);
+        }
+        setBills(loadedBills);
+      } finally {
+        setBootReady(true);
       }
     })();
     void loadPreferences().then(setPrefs);
@@ -127,8 +157,17 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
 
   // On sign-in: load only the user's account bills from PostgreSQL (never merge Guest demo bills)
   useEffect(() => {
+    if (!authState.isLoaded) return;
     if (!authState.isSignedIn) {
       hasSyncedUserRef.current = false;
+      void (async () => {
+        const mode = await AsyncStorage.getItem("kagazsaathi_session_mode");
+        if (mode === "account") {
+          await saveBills([]);
+          setBills([]);
+          await AsyncStorage.setItem("kagazsaathi_session_mode", "guest");
+        }
+      })();
       return;
     }
     if (hasSyncedUserRef.current) return;
@@ -269,6 +308,7 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
       await authState.signOut();
     } finally {
       await AsyncStorage.setItem("kagazsaathi_session_mode", "guest");
+      await AsyncStorage.removeItem("kagazsaathi_entered_workspace");
       await saveBills([]);
       setBills([]);
       setSelectedBill(null);
@@ -286,13 +326,27 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
   }, [authState.isSignedIn]);
 
   if (!enteredWorkspace && !authState.isSignedIn) {
+    if (!bootReady || (clerkEnabled && !authState.isLoaded)) {
+      return (
+        <SafeAreaView style={styles.safeArea}>
+          <StatusBar style="dark" />
+          {clerkEnabled && <ClerkAuthConnector onState={setAuthState} />}
+          <View style={styles.bootSplash}>
+            <ActivityIndicator size="large" color={COLORS.accent} />
+          </View>
+        </SafeAreaView>
+      );
+    }
     return (
       <SafeAreaView style={styles.safeArea}>
         <StatusBar style="dark" />
         {clerkEnabled && <ClerkAuthConnector onState={setAuthState} />}
         <OnboardingAuthScreen
           clerkEnabled={clerkEnabled}
-          onContinueAsGuest={() => setEnteredWorkspace(true)}
+          onContinueAsGuest={() => {
+            setEnteredWorkspace(true);
+            void AsyncStorage.setItem("kagazsaathi_entered_workspace", "1");
+          }}
         />
       </SafeAreaView>
     );
@@ -340,7 +394,10 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
         isSyncingAccount={isSyncingAccount}
         onOpenAuth={() => setShowAuthModal(true)}
         onSignOut={handleSignOut}
-        onBackToOnboarding={() => setEnteredWorkspace(false)}
+        onBackToOnboarding={() => {
+          setEnteredWorkspace(false);
+          void AsyncStorage.removeItem("kagazsaathi_entered_workspace");
+        }}
       />
       <BillDetailModal
         bill={selectedBill}
@@ -381,6 +438,14 @@ export default function App() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  bootSplash: {
+    flex: 1,
+    width: "100%",
+    minHeight: "100%",
+    alignItems: "center",
+    justifyContent: "center",
     backgroundColor: COLORS.bg,
   },
 });

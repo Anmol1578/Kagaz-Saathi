@@ -149,7 +149,7 @@ export function BillDetailModal({
       await onUpdateBill({
         ...bill,
         notificationId,
-        reminderAt: bill.dueDate,
+        reminderAt: `${bill.dueDate}T09:00:00`,
       });
       setReminderStatus(message);
     } catch (err) {

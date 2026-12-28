@@ -199,6 +199,31 @@ export async function parseVoiceExpense(
   };
 }
 
+export async function transcribeAudioFile(
+  fileUri: string,
+  targetLanguage: SupportedLanguage,
+): Promise<string> {
+  const formData = new FormData();
+  formData.append("targetLanguage", targetLanguage);
+  formData.append("file", {
+    uri: fileUri,
+    name: "voice.m4a",
+    type: "audio/m4a",
+  } as unknown as Blob);
+
+  const response = await fetch(`${API_BASE_URL}/api/transcribe`, {
+    method: "POST",
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw new Error(await parseApiError(response));
+  }
+
+  const data = (await response.json()) as { transcript?: string };
+  return data.transcript?.trim() ?? "";
+}
+
 export async function fetchRemoteBills(token: string): Promise<Bill[]> {
   const response = await fetch(`${API_BASE_URL}/api/bills`, {
     method: "GET",

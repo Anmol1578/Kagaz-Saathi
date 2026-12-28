@@ -16,10 +16,33 @@ if (Platform.OS !== "web") {
 
 async function ensurePermission(): Promise<boolean> {
   if (Platform.OS === "web") return true;
+  if (Platform.OS === "android") {
+    await Notifications.setNotificationChannelAsync("kagazsaathi-reminders", {
+      name: "Payment Reminders",
+      importance: Notifications.AndroidImportance.HIGH,
+      sound: "default",
+      vibrationPattern: [0, 250, 250, 250],
+    }).catch(() => {});
+  }
   const current = await Notifications.getPermissionsAsync();
   if (current.status === "granted") return true;
   const requested = await Notifications.requestPermissionsAsync();
   return requested.status === "granted";
+}
+
+export async function cancelScheduledReminder(
+  notificationId?: string | null,
+): Promise<void> {
+  if (
+    Platform.OS === "web" ||
+    !notificationId ||
+    notificationId.startsWith("web-")
+  ) {
+    return;
+  }
+  await Notifications.cancelScheduledNotificationAsync(notificationId).catch(
+    () => {},
+  );
 }
 
 export async function scheduleDueDateReminder(
@@ -131,9 +154,36 @@ export async function scheduleCustomDateTimeReminder(
     month: "short",
     hour: "numeric",
     minute: "2-digit",
+    hour12: true,
   });
 
   if (Platform.OS === "web") {
+    const delayMs = targetDate.getTime() - now.getTime();
+    if (
+      typeof window !== "undefined" &&
+      delayMs > 0 &&
+      delayMs <= 86_400_000
+    ) {
+      if (
+        "Notification" in window &&
+        window.Notification.permission === "default"
+      ) {
+        void window.Notification.requestPermission().catch(() => {});
+      }
+      window.setTimeout(() => {
+        const msg = `KagazSaathi Reminder: ${bill.merchant} — ₹${bill.amount.toLocaleString("en-IN")} (${bill.item})`;
+        if (
+          "Notification" in window &&
+          window.Notification.permission === "granted"
+        ) {
+          new window.Notification("KagazSaathi Payment Reminder", {
+            body: msg,
+          });
+        } else {
+          window.alert(msg);
+        }
+      }, delayMs);
+    }
     return {
       notificationId: `web-custom-${Date.now()}`,
       reminderAt: targetDate.toISOString(),
@@ -145,6 +195,8 @@ export async function scheduleCustomDateTimeReminder(
   if (!granted) {
     throw new Error("Notification permission denied");
   }
+
+  await cancelScheduledReminder(bill.notificationId);
 
   const isFuture = targetDate.getTime() > now.getTime();
   const trigger: Notifications.NotificationTriggerInput = isFuture
@@ -162,6 +214,9 @@ export async function scheduleCustomDateTimeReminder(
       title: `KagazSaathi Reminder: ${bill.merchant}`,
       body: `₹${bill.amount.toLocaleString("en-IN")} for ${bill.item}${bill.dueDate ? ` (Due ${bill.dueDate})` : ""}.`,
       sound: true,
+      ...(Platform.OS === "android"
+        ? { channelId: "kagazsaathi-reminders" }
+        : {}),
     },
     trigger,
   });

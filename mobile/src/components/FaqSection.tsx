@@ -104,8 +104,8 @@ export function FaqSection() {
 
 const styles = StyleSheet.create({
   container: {
-    gap: 24,
-    paddingVertical: 16,
+    gap: 12,
+    paddingVertical: 8,
   },
   containerWide: {
     flexDirection: "row",
@@ -123,11 +123,11 @@ const styles = StyleSheet.create({
   },
   title: {
     color: COLORS.ink,
-    fontSize: 34,
-    lineHeight: 40,
+    fontSize: 24,
+    lineHeight: 30,
     fontWeight: "600",
     fontFamily: FONTS.display,
-    letterSpacing: -0.8,
+    letterSpacing: -0.6,
   },
   titleWide: {
     fontSize: 48,
@@ -151,9 +151,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 16,
-    paddingVertical: 20,
-    minHeight: 56,
+    gap: 14,
+    paddingVertical: 14,
+    minHeight: 46,
   },
   question: {
     flex: 1,

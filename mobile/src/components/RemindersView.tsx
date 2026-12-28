@@ -1,7 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -11,6 +10,12 @@ import {
 } from "react-native";
 import { COLORS, FONTS, SOFT_SHADOW } from "../constants/theme";
 import {
+  DateTimePickerModal,
+  formatDateDisplay,
+  formatTime12h,
+} from "./DateTimePickerModal";
+import {
+  cancelScheduledReminder,
   scheduleCustomDateTimeReminder,
   scheduleTestReminderIn5s,
 } from "../services/notifications";
@@ -29,7 +34,7 @@ interface RemindersViewProps {
 function getDefaultDateIso(daysAhead = 2): string {
   const d = new Date();
   d.setDate(d.getDate() + daysAhead);
-  return d.toISOString().slice(0, 10);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 function getDaysUntil(dueDate: string): number {
@@ -63,14 +68,21 @@ export function RemindersView({
   const [newAmount, setNewAmount] = useState("");
   const [customDate, setCustomDate] = useState<string>(getDefaultDateIso(2));
   const [customTime, setCustomTime] = useState<string>("09:00");
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    kind: "success" | "error";
+  } | null>(null);
 
-  // Per-bill inline calendar & time picker state
-  const [pickingBillId, setPickingBillId] = useState<string | null>(null);
-  const [billDateDraft, setBillDateDraft] = useState<string>(
-    getDefaultDateIso(2),
-  );
-  const [billTimeDraft, setBillTimeDraft] = useState<string>("09:00");
+  // Calendar + AM/PM Time Picker modal target
+  const [pickerTarget, setPickerTarget] = useState<
+    { kind: "custom" } | { kind: "bill"; bill: Bill } | null
+  >(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const unpaidLedgerBills = useMemo(
     () => bills.filter((b) => !b.paid),
@@ -129,18 +141,27 @@ export function RemindersView({
     [bills],
   );
 
-  function openBillDatePicker(bill: Bill) {
-    if (pickingBillId === bill.id) {
-      setPickingBillId(null);
-      return;
+  function getBillInitialDateTime(bill: Bill): { dateIso: string; time24: string } {
+    if (bill.reminderAt) {
+      const d = new Date(bill.reminderAt);
+      if (!Number.isNaN(d.getTime())) {
+        const dateIso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const time24 = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        return { dateIso, time24 };
+      }
     }
-    setBillDateDraft(bill.dueDate ?? getDefaultDateIso(2));
-    setBillTimeDraft("09:00");
-    setPickingBillId(bill.id);
+    return {
+      dateIso: bill.dueDate ?? getDefaultDateIso(2),
+      time24: "09:00",
+    };
   }
 
-  async function handleSaveBillReminder(bill: Bill) {
-    const target = new Date(`${billDateDraft}T${billTimeDraft}:00`);
+  async function handleSaveBillReminder(
+    bill: Bill,
+    dateIso: string,
+    time24: string,
+  ) {
+    const target = new Date(`${dateIso}T${time24}:00`);
     try {
       const res = await scheduleCustomDateTimeReminder(bill, target);
       await onUpdateBill({
@@ -148,14 +169,40 @@ export function RemindersView({
         notificationId: res.notificationId,
         reminderAt: res.reminderAt,
       });
-      setPickingBillId(null);
-      setFeedback(`Reminder set for "${bill.item}" — ${res.message}`);
+      setPickerTarget(null);
+      setFeedback({
+        text: `Reminder set for "${bill.item}" — ${res.message}`,
+        kind: "success",
+      });
     } catch (err) {
-      setFeedback(
-        err instanceof Error
-          ? err.message
-          : "Please select a valid date and time.",
-      );
+      setFeedback({
+        text:
+          err instanceof Error
+            ? err.message
+            : "Please select a valid date and time.",
+        kind: "error",
+      });
+    }
+  }
+
+  async function handleCancelBillReminder(bill: Bill) {
+    try {
+      await cancelScheduledReminder(bill.notificationId);
+      await onUpdateBill({
+        ...bill,
+        notificationId: null,
+        reminderAt: null,
+      });
+      setFeedback({
+        text: `Reminder cancelled for "${bill.item}".`,
+        kind: "success",
+      });
+    } catch (err) {
+      setFeedback({
+        text:
+          err instanceof Error ? err.message : "Could not cancel reminder.",
+        kind: "error",
+      });
     }
   }
 
@@ -163,11 +210,11 @@ export function RemindersView({
     const title = newTitle.trim();
     const amount = Number(newAmount.replace(/[^\d.]/g, ""));
     if (!title) {
-      setFeedback("Enter a reminder title first.");
+      setFeedback({ text: "Enter a reminder title first.", kind: "error" });
       return;
     }
     if (!Number.isFinite(amount) || amount <= 0) {
-      setFeedback("Enter a valid rupee amount.");
+      setFeedback({ text: "Enter a valid rupee amount.", kind: "error" });
       return;
     }
 
@@ -198,13 +245,15 @@ export function RemindersView({
       });
       setNewTitle("");
       setNewAmount("");
-      setFeedback(res.message);
+      setFeedback({ text: res.message, kind: "success" });
     } catch (err) {
-      setFeedback(
-        err instanceof Error
-          ? err.message
-          : "Please enter a valid date and time.",
-      );
+      setFeedback({
+        text:
+          err instanceof Error
+            ? err.message
+            : "Please enter a valid date and time.",
+        kind: "error",
+      });
     }
   }
 
@@ -212,11 +261,13 @@ export function RemindersView({
     try {
       const res = await scheduleTestReminderIn5s(bill);
       await onUpdateBill({ ...bill, notificationId: res.notificationId });
-      setFeedback(res.message);
+      setFeedback({ text: res.message, kind: "success" });
     } catch (err) {
-      setFeedback(
-        err instanceof Error ? err.message : "Could not schedule test alert.",
-      );
+      setFeedback({
+        text:
+          err instanceof Error ? err.message : "Could not schedule test alert.",
+        kind: "error",
+      });
     }
   }
 
@@ -270,17 +321,27 @@ export function RemindersView({
 
       {/* Top 3 Compact Summary Cards */}
       <View style={[styles.kpiGrid, isDesktop && styles.kpiGridDesktop]}>
-        <View style={styles.kpiCard}>
+        <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
           <Text style={styles.kpiLabel}>Active Reminders</Text>
-          <Text style={styles.kpiValue}>{activeRemindersCount}</Text>
+          <Text style={[styles.kpiValue, !isDesktop && styles.kpiValueMobile]}>
+            {activeRemindersCount}
+          </Text>
         </View>
-        <View style={styles.kpiCard}>
+        <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
           <Text style={styles.kpiLabel}>Due Within 7 Days</Text>
-          <Text style={styles.kpiValue}>{dueThisWeek.length}</Text>
+          <Text style={[styles.kpiValue, !isDesktop && styles.kpiValueMobile]}>
+            {dueThisWeek.length}
+          </Text>
         </View>
-        <View style={styles.kpiCard}>
+        <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
           <Text style={styles.kpiLabel}>Potential Fees Avoided</Text>
-          <Text style={[styles.kpiValue, styles.kpiSage]}>
+          <Text
+            style={[
+              styles.kpiValue,
+              styles.kpiSage,
+              !isDesktop && styles.kpiValueMobile,
+            ]}
+          >
             ₹{totalFeesAvoided.toLocaleString("en-IN")}
           </Text>
         </View>
@@ -298,16 +359,120 @@ export function RemindersView({
         <View
           style={[
             styles.templatesGrid,
+            !isDesktop && styles.templatesGridMobile,
             isDesktop && styles.templatesGridDesktop,
           ]}
         >
           {unpaidLedgerBills.map((bill) => {
             const isActive = Boolean(bill.notificationId);
-            const isPicking = pickingBillId === bill.id;
-            const statusLabel =
+            const reminderMs = bill.reminderAt
+              ? new Date(bill.reminderAt).getTime()
+              : NaN;
+            const isCompleted =
+              isActive && Number.isFinite(reminderMs) && reminderMs <= nowMs;
+            const formattedTime =
               isActive && bill.reminderAt
-                ? `Active · ${new Date(bill.reminderAt).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`
-                : "No reminder set";
+                ? new Date(bill.reminderAt).toLocaleString("en-IN", {
+                    day: "numeric",
+                    month: "short",
+                    hour: "numeric",
+                    minute: "2-digit",
+                    hour12: true,
+                  })
+                : "";
+            const statusLabel = isActive
+              ? isCompleted
+                ? `Notified · ${formattedTime}`
+                : `Active · ${formattedTime}`
+              : "No reminder set";
+
+            if (!isDesktop) {
+              return (
+                <View key={`act-${bill.id}`} style={styles.mobileRemCard}>
+                  <View style={styles.mobileRemLeft}>
+                    <View style={styles.mobileRemTopLine}>
+                      <Text style={styles.mobileRemTitle} numberOfLines={1}>
+                        {bill.item}
+                      </Text>
+                      <Text style={styles.mobileRemAmt}>
+                        ₹{bill.amount.toLocaleString("en-IN")}
+                      </Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.mobileRemSub,
+                        isActive &&
+                          (isCompleted
+                            ? styles.mobileRemSubDone
+                            : styles.mobileRemSubActive),
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {isActive
+                        ? statusLabel
+                        : `${bill.customCategory || bill.category} · ${bill.dueDate ? `Due ${bill.dueDate}` : "No reminder set"}`}
+                    </Text>
+                  </View>
+
+                  <View style={styles.remPillGroup}>
+                    <Pressable
+                      onPress={() => setPickerTarget({ kind: "bill", bill })}
+                      style={[
+                        styles.mobileRemBtn,
+                        isActive &&
+                          (isCompleted
+                            ? styles.completedPill
+                            : styles.remindedPill),
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          isActive
+                            ? isCompleted
+                              ? "checkmark-done"
+                              : "notifications"
+                            : "calendar-outline"
+                        }
+                        size={14}
+                        color={
+                          isActive
+                            ? isCompleted
+                              ? COLORS.sage
+                              : COLORS.accent
+                            : COLORS.accentInk
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.mobileRemBtnText,
+                          isActive &&
+                            (isCompleted
+                              ? styles.completedPillText
+                              : styles.remindedPillText),
+                        ]}
+                      >
+                        {isActive
+                          ? isCompleted
+                            ? "Delivered"
+                            : "Active"
+                          : "Remind"}
+                      </Text>
+                    </Pressable>
+                    {isActive && (
+                      <Pressable
+                        onPress={() => void handleCancelBillReminder(bill)}
+                        style={styles.cancelRemIconBtn}
+                        hitSlop={6}
+                        accessibilityLabel={`Cancel reminder for ${bill.item}`}
+                      >
+                        <Ionicons name="close" size={14} color={COLORS.muted} />
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+              );
+            }
+
             return (
               <View
                 key={`act-${bill.id}`}
@@ -340,107 +505,68 @@ export function RemindersView({
                     style={[
                       styles.tplSuggest,
                       !isActive && styles.tplUnsetLabel,
+                      isCompleted && styles.tplDoneLabel,
                     ]}
                     numberOfLines={1}
                   >
                     {statusLabel}
                   </Text>
-                  <Pressable
-                    onPress={() => openBillDatePicker(bill)}
-                    style={[
-                      styles.tplActivateBtn,
-                      isActive && !isPicking && styles.tplActiveBtn,
-                    ]}
-                  >
-                    <Ionicons
-                      name={
-                        isPicking
-                          ? "close"
-                          : isActive
-                            ? "checkmark"
-                            : "calendar-outline"
-                      }
-                      size={13}
-                      color={
-                        isActive && !isPicking ? COLORS.sage : COLORS.accentInk
-                      }
-                    />
-                    <Text
+                  <View style={styles.remPillGroup}>
+                    <Pressable
+                      onPress={() => setPickerTarget({ kind: "bill", bill })}
                       style={[
-                        styles.tplActivateText,
-                        isActive && !isPicking && styles.tplActiveText,
+                        styles.tplActivateBtn,
+                        isActive &&
+                          (isCompleted
+                            ? styles.completedPill
+                            : styles.remindedPill),
                       ]}
                     >
-                      {isPicking ? "Cancel" : isActive ? "Change" : "Set reminder"}
-                    </Text>
-                  </Pressable>
-                </View>
-
-                {isPicking && (
-                  <View style={styles.inlineBillPicker}>
-                    <View style={styles.inlinePickerInputs}>
-                      {Platform.OS === "web" ? (
-                        <input
-                          type="date"
-                          value={billDateDraft}
-                          onChange={(e) => setBillDateDraft(e.target.value)}
-                          style={{
-                            backgroundColor: COLORS.card,
-                            border: `1px solid ${COLORS.line}`,
-                            borderRadius: 8,
-                            padding: "6px 8px",
-                            fontSize: 12.5,
-                            color: COLORS.ink,
-                            fontFamily: "inherit",
-                            flex: 1,
-                            minWidth: 0,
-                          }}
-                        />
-                      ) : (
-                        <TextInput
-                          value={billDateDraft}
-                          onChangeText={setBillDateDraft}
-                          placeholder="YYYY-MM-DD"
-                          placeholderTextColor={COLORS.muted}
-                          style={[styles.pickerInput, styles.inlineMiniInput]}
-                        />
-                      )}
-
-                      {Platform.OS === "web" ? (
-                        <input
-                          type="time"
-                          value={billTimeDraft}
-                          onChange={(e) => setBillTimeDraft(e.target.value)}
-                          style={{
-                            backgroundColor: COLORS.card,
-                            border: `1px solid ${COLORS.line}`,
-                            borderRadius: 8,
-                            padding: "6px 8px",
-                            fontSize: 12.5,
-                            color: COLORS.ink,
-                            fontFamily: "inherit",
-                            width: 100,
-                          }}
-                        />
-                      ) : (
-                        <TextInput
-                          value={billTimeDraft}
-                          onChangeText={setBillTimeDraft}
-                          placeholder="09:00"
-                          placeholderTextColor={COLORS.muted}
-                          style={[styles.pickerInput, styles.inlineMiniTime]}
-                        />
-                      )}
-                    </View>
-
-                    <Pressable
-                      onPress={() => void handleSaveBillReminder(bill)}
-                      style={styles.inlineSaveBtn}
-                    >
-                      <Text style={styles.inlineSaveText}>Save Alert</Text>
+                      <Ionicons
+                        name={
+                          isActive
+                            ? isCompleted
+                              ? "checkmark-done"
+                              : "notifications"
+                            : "calendar-outline"
+                        }
+                        size={14}
+                        color={
+                          isActive
+                            ? isCompleted
+                              ? COLORS.sage
+                              : COLORS.accent
+                            : COLORS.accentInk
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.tplActivateText,
+                          isActive &&
+                            (isCompleted
+                              ? styles.completedPillText
+                              : styles.remindedPillText),
+                        ]}
+                      >
+                        {isActive
+                          ? isCompleted
+                            ? "Delivered"
+                            : "Active"
+                          : "Set reminder"}
+                      </Text>
                     </Pressable>
+                    {isActive && (
+                      <Pressable
+                        onPress={() => void handleCancelBillReminder(bill)}
+                        style={styles.cancelRemIconBtn}
+                        hitSlop={6}
+                        accessibilityLabel={`Cancel reminder for ${bill.item}`}
+                      >
+                        <Ionicons name="close" size={14} color={COLORS.muted} />
+                      </Pressable>
+                    )}
                   </View>
-                )}
+                </View>
               </View>
             );
           })}
@@ -481,62 +607,32 @@ export function RemindersView({
 
           <View style={styles.pickerField}>
             <Text style={styles.pickerLabel}>Date</Text>
-            {Platform.OS === "web" ? (
-              <input
-                type="date"
-                value={customDate}
-                onChange={(e) => setCustomDate(e.target.value)}
-                style={{
-                  backgroundColor: COLORS.recessed,
-                  border: `1px solid ${COLORS.line}`,
-                  borderRadius: 10,
-                  padding: "8px 10px",
-                  fontSize: 13,
-                  color: COLORS.ink,
-                  fontFamily: "inherit",
-                  width: "100%",
-                  boxSizing: "border-box",
-                }}
+            <Pressable
+              onPress={() => setPickerTarget({ kind: "custom" })}
+              style={styles.pickerPillBtn}
+            >
+              <Ionicons
+                name="calendar-outline"
+                size={14}
+                color={COLORS.accent}
               />
-            ) : (
-              <TextInput
-                value={customDate}
-                onChangeText={setCustomDate}
-                placeholder="YYYY-MM-DD"
-                placeholderTextColor={COLORS.muted}
-                style={styles.pickerInput}
-              />
-            )}
+              <Text style={styles.pickerPillText} numberOfLines={1}>
+                {formatDateDisplay(customDate)}
+              </Text>
+            </Pressable>
           </View>
 
           <View style={styles.pickerField}>
-            <Text style={styles.pickerLabel}>Time</Text>
-            {Platform.OS === "web" ? (
-              <input
-                type="time"
-                value={customTime}
-                onChange={(e) => setCustomTime(e.target.value)}
-                style={{
-                  backgroundColor: COLORS.recessed,
-                  border: `1px solid ${COLORS.line}`,
-                  borderRadius: 10,
-                  padding: "8px 10px",
-                  fontSize: 13,
-                  color: COLORS.ink,
-                  fontFamily: "inherit",
-                  width: "100%",
-                  boxSizing: "border-box",
-                }}
-              />
-            ) : (
-              <TextInput
-                value={customTime}
-                onChangeText={setCustomTime}
-                placeholder="09:00"
-                placeholderTextColor={COLORS.muted}
-                style={styles.pickerInput}
-              />
-            )}
+            <Text style={styles.pickerLabel}>Time (AM/PM)</Text>
+            <Pressable
+              onPress={() => setPickerTarget({ kind: "custom" })}
+              style={styles.pickerPillBtn}
+            >
+              <Ionicons name="time-outline" size={14} color={COLORS.accent} />
+              <Text style={styles.pickerPillText} numberOfLines={1}>
+                {formatTime12h(customTime)}
+              </Text>
+            </Pressable>
           </View>
 
           <Pressable
@@ -554,8 +650,20 @@ export function RemindersView({
       </View>
 
       {feedback && (
-        <View style={styles.feedbackBanner}>
-          <Text style={styles.feedbackText}>{feedback}</Text>
+        <View
+          style={[
+            styles.feedbackBanner,
+            feedback.kind === "error" && styles.feedbackErrorBanner,
+          ]}
+        >
+          <Text
+            style={[
+              styles.feedbackText,
+              feedback.kind === "error" && styles.feedbackErrorText,
+            ]}
+          >
+            {feedback.text}
+          </Text>
         </View>
       )}
 
@@ -592,6 +700,35 @@ export function RemindersView({
           </View>
         </View>
       )}
+      {/* Calendar + AM/PM Time Picker Modal */}
+      {(() => {
+        const billInit =
+          pickerTarget?.kind === "bill"
+            ? getBillInitialDateTime(pickerTarget.bill)
+            : null;
+        return (
+          <DateTimePickerModal
+            visible={pickerTarget !== null}
+            title={
+              pickerTarget?.kind === "bill"
+                ? `Remind: ${pickerTarget.bill.item}`
+                : "Select Reminder Date & Time"
+            }
+            initialDate={billInit ? billInit.dateIso : customDate}
+            initialTime={billInit ? billInit.time24 : customTime}
+            onClose={() => setPickerTarget(null)}
+            onConfirm={(dateIso, time24) => {
+              if (pickerTarget?.kind === "bill") {
+                void handleSaveBillReminder(pickerTarget.bill, dateIso, time24);
+              } else {
+                setCustomDate(dateIso);
+                setCustomTime(time24);
+                setPickerTarget(null);
+              }
+            }}
+          />
+        );
+      })()}
     </View>
   );
 }
@@ -618,7 +755,7 @@ const styles = StyleSheet.create({
     letterSpacing: -0.4,
   },
 
-  kpiGrid: { gap: 10 },
+  kpiGrid: { flexDirection: "row", gap: 8 },
   kpiGridDesktop: { flexDirection: "row", gap: 12 },
   kpiCard: {
     flex: 1,
@@ -626,22 +763,29 @@ const styles = StyleSheet.create({
     borderColor: COLORS.line,
     borderWidth: 1,
     borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
     gap: 2,
     ...SOFT_SHADOW,
   },
+  kpiCardMobile: {
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+  },
   kpiLabel: {
     color: COLORS.muted,
-    fontSize: 11.5,
+    fontSize: 10.5,
     fontWeight: "600",
     fontFamily: FONTS.body,
   },
   kpiValue: {
     color: COLORS.ink,
-    fontSize: 20,
+    fontSize: 17,
     fontWeight: "700",
     fontFamily: FONTS.mono,
+  },
+  kpiValueMobile: {
+    fontSize: 15,
   },
   kpiSage: { color: COLORS.sage },
 
@@ -664,7 +808,75 @@ const styles = StyleSheet.create({
   },
 
   templatesGrid: { gap: 10 },
+  templatesGridMobile: { gap: 6 },
   templatesGridDesktop: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
+  mobileRemCard: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    ...SOFT_SHADOW,
+  },
+  mobileRemLeft: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  mobileRemTopLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  mobileRemTitle: {
+    flex: 1,
+    color: COLORS.ink,
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
+  mobileRemAmt: {
+    color: COLORS.ink,
+    fontSize: 15,
+    fontWeight: "800",
+    fontFamily: FONTS.mono,
+  },
+  mobileRemSub: {
+    color: COLORS.muted,
+    fontSize: 12.5,
+    fontWeight: "500",
+    lineHeight: 17,
+    fontFamily: FONTS.body,
+  },
+  mobileRemSubActive: {
+    color: COLORS.accent,
+    fontWeight: "600",
+  },
+  mobileRemSubDone: {
+    color: COLORS.sage,
+    fontWeight: "600",
+  },
+  mobileRemBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.accent,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  mobileRemBtnText: {
+    color: COLORS.accentInk,
+    fontSize: 12.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
   templateCard: {
     backgroundColor: COLORS.card,
     borderColor: COLORS.line,
@@ -719,6 +931,10 @@ const styles = StyleSheet.create({
     color: COLORS.muted,
     fontWeight: "500",
   },
+  tplDoneLabel: {
+    color: COLORS.sage,
+    fontWeight: "600",
+  },
   tplActivateBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -731,6 +947,16 @@ const styles = StyleSheet.create({
   tplActiveBtn: {
     backgroundColor: COLORS.sageBg,
   },
+  remindedPill: {
+    backgroundColor: COLORS.accentSoft,
+    borderWidth: 1,
+    borderColor: "rgba(109, 40, 73, 0.25)",
+  },
+  completedPill: {
+    backgroundColor: COLORS.sageBg,
+    borderWidth: 1,
+    borderColor: "rgba(42, 89, 62, 0.28)",
+  },
   tplActivateText: {
     color: COLORS.accentInk,
     fontSize: 11.5,
@@ -740,38 +966,44 @@ const styles = StyleSheet.create({
   tplActiveText: {
     color: COLORS.sage,
   },
-  inlineBillPicker: {
-    marginTop: 6,
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.line,
-    gap: 8,
+  remindedPillText: {
+    color: COLORS.accent,
+    fontWeight: "800",
   },
-  inlinePickerInputs: {
+  completedPillText: {
+    color: COLORS.sage,
+    fontWeight: "800",
+  },
+  remPillGroup: {
     flexDirection: "row",
+    alignItems: "center",
     gap: 6,
+  },
+  cancelRemIconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: COLORS.recessed,
+    borderWidth: 1,
+    borderColor: COLORS.line,
     alignItems: "center",
+    justifyContent: "center",
   },
-  inlineMiniInput: {
-    flex: 1,
-    paddingVertical: 6,
-    fontSize: 12.5,
-  },
-  inlineMiniTime: {
-    width: 82,
-    paddingVertical: 6,
-    fontSize: 12.5,
-  },
-  inlineSaveBtn: {
-    backgroundColor: COLORS.sage,
-    borderRadius: 999,
-    paddingVertical: 7,
+  pickerPillBtn: {
+    flexDirection: "row",
     alignItems: "center",
+    gap: 6,
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
   },
-  inlineSaveText: {
-    color: COLORS.accentInk,
-    fontSize: 12,
-    fontWeight: "700",
+  pickerPillText: {
+    color: COLORS.ink,
+    fontSize: 13,
+    fontWeight: "600",
     fontFamily: FONTS.body,
   },
 
@@ -837,11 +1069,17 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 10,
   },
+  feedbackErrorBanner: {
+    backgroundColor: COLORS.dangerBg,
+  },
   feedbackText: {
     color: COLORS.sage,
     fontSize: 12.5,
     fontWeight: "600",
     fontFamily: FONTS.body,
+  },
+  feedbackErrorText: {
+    color: COLORS.danger,
   },
 
   scheduleGroups: { gap: 12 },

@@ -1,5 +1,8 @@
-import { useOAuth, useSignIn, useSignUp } from "@clerk/expo";
+import { useSignIn, useSignUp } from "@clerk/expo";
+import { useSSO } from "@clerk/expo/experimental";
 import { Ionicons } from "@expo/vector-icons";
+import * as AuthSession from "expo-auth-session";
+import * as WebBrowser from "expo-web-browser";
 import React, { useState } from "react";
 import {
   ActivityIndicator,
@@ -14,6 +17,8 @@ import {
 } from "react-native";
 import { COLORS, FONTS, SOFT_SHADOW } from "../constants/theme";
 import { BackgroundPattern } from "./BackgroundPattern";
+
+WebBrowser.maybeCompleteAuthSession();
 
 interface OnboardingAuthScreenProps {
   clerkEnabled: boolean;
@@ -55,7 +60,7 @@ function extractClerkError(err: unknown): string {
 function ClerkOnboardingForm() {
   const { signIn } = useSignIn();
   const { signUp } = useSignUp();
-  const { startOAuthFlow } = useOAuth({ strategy: "oauth_google" });
+  const { startSSOFlow } = useSSO();
 
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
@@ -68,14 +73,38 @@ function ClerkOnboardingForm() {
   async function handleGoogleOAuth() {
     setBusy(true);
     setError(null);
+    const redirectUrl = AuthSession.makeRedirectUri({
+      path: "oauth-native-callback",
+    });
     try {
-      const { createdSessionId, setActive } = await startOAuthFlow();
-      if (createdSessionId && setActive) {
-        await setActive({ session: createdSessionId });
+      if (Platform.OS === "android") {
+        await WebBrowser.warmUpAsync().catch(() => {});
+      }
+      const { createdSessionId, authSessionResult, signIn: ssoSignIn, signUp: ssoSignUp } =
+        await startSSOFlow({
+          strategy: "oauth_google",
+          redirectUrl,
+        });
+      if (!createdSessionId) {
+        const status = ssoSignUp?.status ?? ssoSignIn?.status;
+        console.warn("Clerk Google SSO did not complete", {
+          redirectUrl,
+          authSessionResult,
+          status,
+        });
+        setError(
+          status
+            ? `Google sign-in incomplete (${status}).`
+            : `Google sign-in did not redirect back (${redirectUrl}). Ensure this URL is in Clerk Native Redirect URLs.`,
+        );
       }
     } catch (err) {
+      console.error("Clerk Google SSO error:", err);
       setError(extractClerkError(err));
     } finally {
+      if (Platform.OS === "android") {
+        void WebBrowser.coolDownAsync().catch(() => {});
+      }
       setBusy(false);
     }
   }
@@ -115,6 +144,10 @@ function ClerkOnboardingForm() {
     const cleanEmail = email.trim();
     if (!cleanEmail || !password) {
       setError("Please enter your email and a password.");
+      return;
+    }
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.");
       return;
     }
     setBusy(true);
@@ -301,7 +334,7 @@ function ClerkOnboardingForm() {
           <ActivityIndicator size="small" color={COLORS.accentInk} />
         ) : (
           <Text style={styles.primaryBtnText}>
-            {mode === "signin" ? "Sign in & sync bills" : "Create free account"}
+            {mode === "signin" ? "Sign in" : "Create free account"}
           </Text>
         )}
       </Pressable>
@@ -347,13 +380,6 @@ export function OnboardingAuthScreen({
         <View style={[styles.container, isWide && styles.containerWide]}>
           {/* Left Column: Onboarding Story */}
           <View style={[styles.leftCol, isWide && styles.leftColWide]}>
-            <View style={styles.eyebrowPill}>
-              <Ionicons name="sparkles" size={12} color={COLORS.accent} />
-              <Text style={styles.eyebrowText}>
-                SARVAM YEAR-END HACKATHON · SAVE MORE MONEY
-              </Text>
-            </View>
-
             <Text style={[styles.heroTitle, isWide && styles.heroTitleWide]}>
               Every bill, understood in{" "}
               <Text style={styles.heroAccent}>your own voice.</Text>
@@ -383,8 +409,16 @@ export function OnboardingAuthScreen({
             </View>
           </View>
 
-          {/* Right Column: Auth Card */}
+          {/* Right Column: Auth Card (shown on top in mobile view) */}
           <View style={[styles.rightCol, isWide && styles.rightColWide]}>
+            {!isWide && (
+              <View style={styles.mobileLeadWrap}>
+                <Text style={styles.mobileLeadTitle}>
+                  Scan, speak & save{" "}
+                  <Text style={styles.heroAccent}>every rupee.</Text>
+                </Text>
+              </View>
+            )}
             <View style={styles.authCard}>
               <View style={styles.authCardHeader}>
                 <Text style={styles.authCardEyebrow}>GET STARTED</Text>
@@ -509,14 +543,15 @@ const styles = StyleSheet.create({
     position: "relative",
     flexGrow: 1,
     justifyContent: "center",
-    paddingHorizontal: 20,
-    paddingVertical: 32,
+    paddingHorizontal: 14,
+    paddingVertical: 18,
   },
   container: {
     maxWidth: 1100,
     width: "100%",
     alignSelf: "center",
-    gap: 28,
+    flexDirection: "column-reverse",
+    gap: 18,
     zIndex: 1,
   },
   containerWide: {
@@ -552,11 +587,11 @@ const styles = StyleSheet.create({
   },
   heroTitle: {
     color: COLORS.ink,
-    fontSize: 32,
-    lineHeight: 38,
+    fontSize: 26,
+    lineHeight: 32,
     fontWeight: "800",
     fontFamily: FONTS.display,
-    letterSpacing: -0.9,
+    letterSpacing: -0.7,
   },
   heroTitleWide: {
     fontSize: 44,
@@ -565,6 +600,21 @@ const styles = StyleSheet.create({
   },
   heroAccent: {
     color: COLORS.accent,
+  },
+  mobileLeadWrap: {
+    paddingHorizontal: 4,
+    paddingTop: 2,
+    paddingBottom: 6,
+    alignItems: "center",
+  },
+  mobileLeadTitle: {
+    color: COLORS.ink,
+    fontSize: 28,
+    fontWeight: "800",
+    lineHeight: 34,
+    letterSpacing: -0.7,
+    textAlign: "center",
+    fontFamily: FONTS.display,
   },
   heroSub: {
     color: COLORS.muted,
@@ -579,12 +629,12 @@ const styles = StyleSheet.create({
   highlightCard: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 12,
+    gap: 10,
     backgroundColor: COLORS.card,
     borderColor: COLORS.line,
     borderWidth: 1,
-    borderRadius: 14,
-    padding: 14,
+    borderRadius: 12,
+    padding: 11,
     ...SOFT_SHADOW,
   },
   highlightIconBox: {
@@ -622,9 +672,9 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.card,
     borderColor: COLORS.line,
     borderWidth: 1,
-    borderRadius: 22,
-    padding: 24,
-    gap: 14,
+    borderRadius: 18,
+    padding: 18,
+    gap: 11,
     ...SOFT_SHADOW,
   },
   authCardHeader: {

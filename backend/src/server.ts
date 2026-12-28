@@ -21,6 +21,7 @@ import {
   isSampleId,
   parseVoiceExpenseWithSarvam105B,
   streamSpeechWithBulbul,
+  transcribeSpeechWithSarvam,
   translateSummaryWithMayura,
 } from "./services/sarvam.js";
 import {
@@ -38,27 +39,48 @@ dotenv.config();
 const app = express();
 const port = Number(process.env.PORT) || 3000;
 
-const ALLOWED_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "application/pdf",
-]);
+function resolveUploadMimeType(mimetype: string, originalname: string): string | null {
+  const mime = (mimetype || "").toLowerCase().trim();
+  if (mime === "image/jpg") return "image/jpeg";
+  if (mime.startsWith("image/")) return mime;
+  if (mime === "application/pdf" || mime === "text/plain") return mime;
+
+  if (!mime || mime === "application/octet-stream") {
+    const ext = originalname.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "pdf") return "application/pdf";
+    if (ext === "txt") return "text/plain";
+    if (ext === "png") return "image/png";
+    if (ext === "webp") return "image/webp";
+    if (ext === "heic") return "image/heic";
+    if (ext === "heif") return "image/heif";
+    if (ext === "gif") return "image/gif";
+    if (ext === "bmp") return "image/bmp";
+    if (ext === "jpg" || ext === "jpeg" || !ext) return "image/jpeg";
+  }
+  return null;
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 20 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if (ALLOWED_MIME_TYPES.has(file.mimetype)) {
+    const resolved = resolveUploadMimeType(file.mimetype, file.originalname);
+    if (resolved) {
+      file.mimetype = resolved;
       cb(null, true);
     } else {
       cb(
         new Error(
-          `Unsupported file type (${file.mimetype}). Please upload a JPG, PNG, WebP image, or PDF.`,
+          `Unsupported file type (${file.mimetype}). Please upload an image, PDF, or text bill.`,
         ),
       );
     }
   },
+});
+
+const audioUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
 });
 
 // Bounded LRU audio cache keyed by `${lang}:${speaker}:${pace}:${text}`
@@ -152,6 +174,7 @@ app.get("/", (_req: Request, res: Response) => {
       "POST /api/expense-summary",
       "POST /api/ask",
       "POST /api/voice-expense",
+      "POST /api/transcribe",
       "GET /api/speak",
       "GET /api/bills (protected)",
       "PUT /api/bills (protected)",
@@ -177,7 +200,7 @@ app.post(
       if (err instanceof multer.MulterError) {
         if (err.code === "LIMIT_FILE_SIZE") {
           res.status(400).json({
-            error: "File is too large. Maximum allowed size is 10 MB.",
+            error: "File is too large. Maximum allowed size is 20 MB.",
           });
           return;
         }
@@ -220,12 +243,16 @@ app.post(
       let ocrUsed = false;
 
       if (req.file) {
-        extractedText = await extractDocumentText(
-          req.file.buffer,
-          req.file.originalname,
-          req.file.mimetype,
-        );
-        ocrUsed = true;
+        if (req.file.mimetype === "text/plain") {
+          extractedText = req.file.buffer.toString("utf8").trim();
+        } else {
+          extractedText = await extractDocumentText(
+            req.file.buffer,
+            req.file.originalname,
+            req.file.mimetype,
+          );
+          ocrUsed = true;
+        }
       } else if (
         typeof req.body?.rawText === "string" &&
         req.body.rawText.trim()
@@ -377,6 +404,33 @@ app.post("/api/voice-expense", async (req: Request, res: Response) => {
   }
 });
 
+app.post(
+  "/api/transcribe",
+  audioUpload.single("file"),
+  async (req: Request, res: Response) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: "Please upload an audio clip." });
+        return;
+      }
+      const targetLanguage = normalizeLanguage(
+        req.body?.targetLanguage ?? req.query?.targetLanguage,
+      );
+      const transcript = await transcribeSpeechWithSarvam(
+        req.file.buffer,
+        req.file.originalname || "voice.m4a",
+        req.file.mimetype || "audio/m4a",
+        targetLanguage,
+      );
+      res.json({ transcript });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to transcribe audio";
+      res.status(500).json({ error: message });
+    }
+  },
+);
+
 app.get("/api/speak", async (req: Request, res: Response) => {
   const textParam = req.query.text;
   const text =
@@ -506,6 +560,8 @@ app.put("/api/bills", async (req: Request, res: Response) => {
   }
 });
 
-app.listen(port, () => {
-  console.log(`KagazSaathi backend listening on http://localhost:${port}`);
+app.listen(port, "0.0.0.0", () => {
+  console.log(
+    `KagazSaathi backend listening on http://0.0.0.0:${port} (LAN & localhost)`,
+  );
 });

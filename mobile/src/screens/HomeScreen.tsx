@@ -1,4 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from "expo-audio";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -30,6 +36,7 @@ import {
   fetchExpenseSummary,
   getSpeakUrl,
   parseVoiceExpense,
+  transcribeAudioFile,
 } from "../services/api";
 import { playSpeechFromUrl, stopSpeech } from "../services/audio";
 import {
@@ -203,6 +210,10 @@ export function HomeScreen({
   const isDesktop = width >= 768;
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const programmaticScrollRef = useRef(false);
+  const programmaticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const [activeTab, setActiveTab] = useState<SectionKey>("overview");
   const [sectionOffsets, setSectionOffsets] = useState<
     Record<SectionKey, number>
@@ -247,21 +258,36 @@ export function HomeScreen({
   const [askQuery, setAskQuery] = useState("");
   const [askAnswer, setAskAnswer] = useState<string | null>(null);
   const [askLoading, setAskLoading] = useState(false);
+  const [isListeningAsk, setIsListeningAsk] = useState(false);
+  const isListeningAskRef = useRef(false);
+  const [transcribingAsk, setTranscribingAsk] = useState(false);
+  const askRecognitionRef = useRef<{ stop: () => void } | null>(null);
+  const askSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loadingSampleMonth, setLoadingSampleMonth] = useState(false);
   const [sampleLoadedMsg, setSampleLoadedMsg] = useState<string | null>(null);
 
   const [showVoicePanel, setShowVoicePanel] = useState(false);
   const [isListeningVoice, setIsListeningVoice] = useState(false);
+  const isListeningVoiceRef = useRef(false);
+  const [transcribingVoice, setTranscribingVoice] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState("");
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceStatusMsg, setVoiceStatusMsg] = useState<string | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestWebTranscriptRef = useRef<string>("");
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<
     "All" | BillCategory
   >("All");
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   async function verifyBackend() {
     try {
@@ -402,8 +428,19 @@ export function HomeScreen({
 
   function scrollToSection(key: SectionKey) {
     setActiveTab(key);
+    programmaticScrollRef.current = true;
+    if (programmaticTimerRef.current) {
+      clearTimeout(programmaticTimerRef.current);
+    }
+    programmaticTimerRef.current = setTimeout(() => {
+      programmaticScrollRef.current = false;
+    }, 350);
+
     const y = sectionOffsets[key] ?? 0;
-    scrollRef.current?.scrollTo({ y: Math.max(0, y - 8), animated: true });
+    scrollRef.current?.scrollTo({
+      y: Math.max(0, y - 8),
+      animated: isDesktop,
+    });
   }
 
   function recordSectionLayout(key: SectionKey, y: number) {
@@ -411,6 +448,7 @@ export function HomeScreen({
   }
 
   function handleScroll(y: number) {
+    if (programmaticScrollRef.current) return;
     const threshold = y + 180;
     if (sectionOffsets.faq > 0 && threshold >= sectionOffsets.faq) {
       setActiveTab("faq");
@@ -469,13 +507,25 @@ export function HomeScreen({
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
     const webFile = (asset as { file?: File }).file;
+    const lowerName = (asset.name || "").toLowerCase();
+    const inferredMime =
+      asset.mimeType === "image/jpg"
+        ? "image/jpeg"
+        : asset.mimeType ||
+          (lowerName.endsWith(".pdf")
+            ? "application/pdf"
+            : lowerName.endsWith(".png")
+              ? "image/png"
+              : lowerName.endsWith(".webp")
+                ? "image/webp"
+                : "image/jpeg");
 
     const action = () =>
       runAnalyzePipeline(() =>
         analyzeBillFile(
           asset.uri,
           asset.name,
-          asset.mimeType ?? "application/pdf",
+          inferredMime,
           selectedLanguage,
           webFile,
         ),
@@ -499,13 +549,18 @@ export function HomeScreen({
     if (result.canceled || !result.assets?.[0]) return;
     const asset = result.assets[0];
     const webFile = (asset as { file?: File }).file;
+    const photoMime =
+      asset.mimeType === "image/jpg"
+        ? "image/jpeg"
+        : asset.mimeType || "image/jpeg";
+    const photoName = asset.fileName || "bill-photo.jpg";
 
     const action = () =>
       runAnalyzePipeline(() =>
         analyzeBillFile(
           asset.uri,
-          asset.fileName ?? "bill-photo.jpg",
-          asset.mimeType ?? "image/jpeg",
+          photoName,
+          photoMime,
           selectedLanguage,
           webFile,
         ),
@@ -572,8 +627,8 @@ export function HomeScreen({
     }
   }
 
-  async function handleAskBills() {
-    const q = askQuery.trim();
+  async function handleAskBills(overrideQuestion?: string) {
+    const q = (overrideQuestion ?? askQuery).trim();
     if (!q || askLoading) return;
     setAskLoading(true);
     setVoiceError(null);
@@ -597,27 +652,94 @@ export function HomeScreen({
     }
   }
 
-  function stopVoiceListening() {
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
+  async function stopAskVoice(autoSubmit = true) {
+    if (askSilenceTimerRef.current) {
+      clearTimeout(askSilenceTimerRef.current);
+      askSilenceTimerRef.current = null;
     }
+
+    if (Platform.OS !== "web") {
+      if (!isListeningAskRef.current) return;
+      isListeningAskRef.current = false;
+      setIsListeningAsk(false);
+      setTranscribingAsk(true);
+      try {
+        await audioRecorder.stop();
+        await setAudioModeAsync({
+          allowsRecording: false,
+          playsInSilentMode: true,
+        });
+        const recordedUri = audioRecorder.uri ?? audioRecorder.getStatus().url;
+        if (!recordedUri) {
+          setVoiceError(
+            "No audio was recorded. Please speak for at least 1 second and try again.",
+          );
+          return;
+        }
+        const text = await transcribeAudioFile(recordedUri, selectedLanguage);
+        if (text) {
+          setAskQuery(text);
+          if (autoSubmit) {
+            void handleAskBills(text);
+          }
+        } else {
+          setVoiceError("Could not hear question clearly. Please try again.");
+        }
+      } catch (err) {
+        setVoiceError(
+          err instanceof Error
+            ? err.message
+            : "Could not transcribe question.",
+        );
+      } finally {
+        setTranscribingAsk(false);
+      }
+      return;
+    }
+
     try {
-      recognitionRef.current?.stop();
+      askRecognitionRef.current?.stop();
     } catch {
       // Ignore stop error
     }
-    recognitionRef.current = null;
-    setIsListeningVoice(false);
+    askRecognitionRef.current = null;
+    setIsListeningAsk(false);
   }
 
-  function startVoiceListening() {
-    setVoiceStatusMsg(null);
-    setError(null);
+  async function startAskVoice() {
+    setVoiceError(null);
+    if (isListeningVoice) {
+      await stopVoiceListening();
+    }
+
     if (Platform.OS !== "web" || typeof window === "undefined") {
-      setVoiceStatusMsg(
-        "Type or dictate with your phone keyboard mic below, then tap Add to ledger.",
-      );
+      try {
+        const perm = await requestRecordingPermissionsAsync();
+        if (!perm.granted) {
+          setVoiceError(
+            "Microphone permission denied. Allow mic access or type your question.",
+          );
+          return;
+        }
+        await setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+        });
+        await audioRecorder.prepareToRecordAsync();
+        audioRecorder.record();
+        isListeningAskRef.current = true;
+        setIsListeningAsk(true);
+        if (askSilenceTimerRef.current) clearTimeout(askSilenceTimerRef.current);
+        askSilenceTimerRef.current = setTimeout(() => {
+          void stopAskVoice(true);
+        }, 9000);
+      } catch (err) {
+        isListeningAskRef.current = false;
+        setIsListeningAsk(false);
+        setVoiceError(
+          err instanceof Error ? err.message : "Could not start microphone.",
+        );
+      }
       return;
     }
 
@@ -626,7 +748,7 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -636,11 +758,208 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
         stop: () => void;
+      };
+    };
+
+    const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechCtor) {
+      setVoiceError("Voice input isn't supported in this browser — type your question.");
+      return;
+    }
+
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = selectedLanguage;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      let latestTranscript = "";
+
+      const scheduleAutoSubmit = (ms: number) => {
+        if (askSilenceTimerRef.current) clearTimeout(askSilenceTimerRef.current);
+        askSilenceTimerRef.current = setTimeout(() => {
+          void stopAskVoice(false);
+          if (latestTranscript.trim()) {
+            void handleAskBills(latestTranscript.trim());
+          }
+        }, ms);
+      };
+
+      recognition.onresult = (event) => {
+        const finals: string[] = [];
+        const interims: string[] = [];
+        for (let i = 0; i < event.results.length; i += 1) {
+          const res = event.results[i];
+          const piece = res[0]?.transcript?.trim();
+          if (!piece) continue;
+          if (res.isFinal) {
+            finals.push(piece);
+          } else {
+            interims.push(piece);
+          }
+        }
+        latestTranscript = [...finals, ...interims].join(" ").trim();
+        setAskQuery(latestTranscript);
+        scheduleAutoSubmit(2400);
+      };
+      recognition.onerror = (event) => {
+        if (event.error === "aborted") return;
+        void stopAskVoice(false);
+        setVoiceError(
+          event.error === "not-allowed"
+            ? "Microphone permission denied."
+            : "Could not hear clearly. Please try again.",
+        );
+      };
+      recognition.onend = () => {
+        if (askSilenceTimerRef.current) {
+          clearTimeout(askSilenceTimerRef.current);
+          askSilenceTimerRef.current = null;
+        }
+        setIsListeningAsk(false);
+        askRecognitionRef.current = null;
+      };
+
+      askRecognitionRef.current = recognition;
+      setIsListeningAsk(true);
+      recognition.start();
+      scheduleAutoSubmit(8000);
+    } catch {
+      void stopAskVoice(false);
+      setVoiceError("Could not start microphone.");
+    }
+  }
+
+  async function stopVoiceListening() {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+
+    if (Platform.OS !== "web") {
+      if (!isListeningVoiceRef.current) return;
+      isListeningVoiceRef.current = false;
+      setIsListeningVoice(false);
+      setTranscribingVoice(true);
+      try {
+        await audioRecorder.stop();
+        await setAudioModeAsync({
+          allowsRecording: false,
+          playsInSilentMode: true,
+        });
+        const recordedUri = audioRecorder.uri ?? audioRecorder.getStatus().url;
+        if (!recordedUri) {
+          setVoiceStatusMsg(
+            "No audio was recorded. Please speak for at least 1 second and try again.",
+          );
+          return;
+        }
+        const text = await transcribeAudioFile(recordedUri, selectedLanguage);
+        if (text) {
+          setVoiceTranscript(text);
+          void handleAddVoiceExpense(text);
+        } else {
+          setVoiceStatusMsg(
+            "Could not hear speech clearly. Try again or type below.",
+          );
+        }
+      } catch (err) {
+        setVoiceStatusMsg(
+          err instanceof Error
+            ? err.message
+            : "Could not transcribe audio. Try again or type below.",
+        );
+      } finally {
+        setTranscribingVoice(false);
+      }
+      return;
+    }
+
+    const hadActiveRecognition = Boolean(recognitionRef.current);
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // Ignore stop error
+    }
+    recognitionRef.current = null;
+    isListeningVoiceRef.current = false;
+    setIsListeningVoice(false);
+    const spoken = latestWebTranscriptRef.current.trim();
+    if (spoken) {
+      latestWebTranscriptRef.current = "";
+      void handleAddVoiceExpense(spoken);
+    } else if (hadActiveRecognition) {
+      setVoiceStatusMsg(
+        "No speech heard. Tap Start to speak again or type below.",
+      );
+    }
+  }
+
+  async function startVoiceListening() {
+    setVoiceStatusMsg(null);
+    setError(null);
+    if (Platform.OS !== "web" || typeof window === "undefined") {
+      try {
+        if (audioRecorder.isRecording) {
+          await audioRecorder.stop().catch(() => {});
+        }
+        const perm = await requestRecordingPermissionsAsync();
+        if (!perm.granted) {
+          setVoiceStatusMsg(
+            "Microphone permission denied. Allow mic access in Settings or type below.",
+          );
+          return;
+        }
+        await setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+        });
+        await audioRecorder.prepareToRecordAsync();
+        audioRecorder.record();
+        isListeningVoiceRef.current = true;
+        setIsListeningVoice(true);
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = setTimeout(() => {
+          void stopVoiceListening();
+        }, 6500);
+      } catch (err) {
+        isListeningVoiceRef.current = false;
+        setIsListeningVoice(false);
+        setVoiceStatusMsg(
+          err instanceof Error
+            ? err.message
+            : "Could not start microphone. You can type below.",
+        );
+      }
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort?: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort?: () => void;
       };
     };
 
@@ -652,37 +971,76 @@ export function HomeScreen({
       return;
     }
 
+    // Abort any leftover recognition instance from before a refresh or previous tap
+    if (recognitionRef.current) {
+      try {
+        (recognitionRef.current as { abort?: () => void; stop: () => void }).abort?.();
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore cleanup error
+      }
+      recognitionRef.current = null;
+    }
+    if (askRecognitionRef.current) {
+      try {
+        askRecognitionRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      askRecognitionRef.current = null;
+      isListeningAskRef.current = false;
+      setIsListeningAsk(false);
+    }
+
     try {
       const recognition = new SpeechCtor();
       recognition.lang = selectedLanguage;
-      recognition.continuous = true;
+      recognition.continuous = false;
       recognition.interimResults = true;
 
       const scheduleAutoStop = (ms: number) => {
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = setTimeout(() => {
-          stopVoiceListening();
+          void stopVoiceListening();
         }, ms);
       };
 
       recognition.onresult = (event) => {
-        const parts: string[] = [];
+        const finals: string[] = [];
+        const interims: string[] = [];
         for (let i = 0; i < event.results.length; i += 1) {
-          const piece = event.results[i][0]?.transcript?.trim();
-          if (piece) parts.push(piece);
+          const res = event.results[i];
+          const piece = res[0]?.transcript?.trim();
+          if (!piece) continue;
+          if (res.isFinal) {
+            finals.push(piece);
+          } else {
+            interims.push(piece);
+          }
         }
-        setVoiceTranscript(parts.join(" ").trim());
-        // Give 4.5s of breathing room after the last spoken word before auto-stopping
-        scheduleAutoStop(4500);
+        const combined = [...finals, ...interims].join(" ").trim();
+        if (combined) {
+          latestWebTranscriptRef.current = combined;
+          setVoiceTranscript(combined);
+        }
+        // Auto-stop shortly after the user finishes speaking
+        scheduleAutoStop(1500);
       };
       recognition.onerror = (event) => {
         if (event.error === "aborted") return;
-        stopVoiceListening();
+        if (silenceTimerRef.current) {
+          clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = null;
+        }
+        latestWebTranscriptRef.current = "";
+        recognitionRef.current = null;
+        isListeningVoiceRef.current = false;
+        setIsListeningVoice(false);
         setVoiceStatusMsg(
           event.error === "not-allowed"
             ? "Microphone permission denied. Allow mic access or type below."
             : event.error === "no-speech"
-              ? "No speech heard. Tap Speak again or type your expense below."
+              ? "No speech heard. Tap Start again or type your expense below."
               : "Could not hear clearly. Try again or edit the text below.",
         );
       };
@@ -691,24 +1049,45 @@ export function HomeScreen({
           clearTimeout(silenceTimerRef.current);
           silenceTimerRef.current = null;
         }
+        isListeningVoiceRef.current = false;
         setIsListeningVoice(false);
         recognitionRef.current = null;
+        const spoken = latestWebTranscriptRef.current.trim();
+        if (spoken) {
+          latestWebTranscriptRef.current = "";
+          void handleAddVoiceExpense(spoken);
+        }
       };
+      latestWebTranscriptRef.current = "";
       recognitionRef.current = recognition;
+      isListeningVoiceRef.current = true;
       setIsListeningVoice(true);
       recognition.start();
-      // Give up to 10s to start speaking
-      scheduleAutoStop(10000);
+      // Give up to 8s to start speaking
+      scheduleAutoStop(8000);
     } catch {
-      stopVoiceListening();
+      latestWebTranscriptRef.current = "";
+      recognitionRef.current = null;
+      isListeningVoiceRef.current = false;
+      setIsListeningVoice(false);
       setVoiceStatusMsg("Could not start microphone. You can type below.");
     }
   }
 
-  async function handleAddVoiceExpense() {
-    const clean = voiceTranscript.trim();
+  async function handleAddVoiceExpense(overrideTranscript?: string) {
+    const clean = (overrideTranscript ?? voiceTranscript).trim();
     if (!clean || voiceSaving) return;
-    stopVoiceListening();
+    if (Platform.OS === "web" && recognitionRef.current) {
+      latestWebTranscriptRef.current = "";
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      recognitionRef.current = null;
+      isListeningVoiceRef.current = false;
+      setIsListeningVoice(false);
+    }
     setVoiceSaving(true);
     setVoiceStatusMsg(null);
     setError(null);
@@ -724,6 +1103,7 @@ export function HomeScreen({
       setSummaryTranscript(null);
       setVoiceStatusMsg(result.spokenConfirmation);
       setVoiceTranscript("");
+      setShowVoicePanel(false);
 
       // Speak crisp confirmation via Bulbul v4-Flash
       try {
@@ -899,9 +1279,19 @@ export function HomeScreen({
       ]}
     >
       {/* Compact Sticky Top Header (60px) */}
-      <View style={styles.stickyHeaderShell}>
-        <View style={[styles.topBar, isDesktop && styles.topBarDesktop]}>
-          <View style={styles.brandWrap}>
+      <View
+        style={[
+          styles.stickyHeaderShell,
+          !isDesktop && styles.stickyHeaderShellMobile,
+        ]}
+      >
+        <View
+          style={[
+            styles.topBar,
+            isDesktop ? styles.topBarDesktop : styles.topBarMobile,
+          ]}
+        >
+          <View style={[styles.brandWrap, !isDesktop && styles.brandWrapMobile]}>
             {onBackToOnboarding && !userLabel && (
               <Pressable
                 onPress={onBackToOnboarding}
@@ -914,10 +1304,14 @@ export function HomeScreen({
                 <Ionicons name="arrow-back" size={20} color={COLORS.accent} />
               </Pressable>
             )}
-            <Text style={styles.wordmark}>KagazSaathi</Text>
-            <View style={styles.badgePill}>
-              <Text style={styles.badgeText}>Sarvam AI</Text>
-            </View>
+            <Text style={[styles.wordmark, !isDesktop && styles.wordmarkMobile]}>
+              KagazSaathi
+            </Text>
+            {isDesktop && (
+              <View style={styles.badgePill}>
+                <Text style={styles.badgeText}>Sarvam AI</Text>
+              </View>
+            )}
           </View>
 
           {isDesktop && (
@@ -1112,7 +1506,12 @@ export function HomeScreen({
         )}
 
         {/* Centered Impactful Header */}
-        <View style={styles.dashboardHeader}>
+        <View
+          style={[
+            styles.dashboardHeader,
+            !isDesktop && styles.dashboardHeaderMobile,
+          ]}
+        >
           <Text
             style={[
               styles.dashboardTitle,
@@ -1175,50 +1574,125 @@ export function HomeScreen({
           )}
         </View>
 
-        {/* 4-Card KPI Summary Strip */}
-        <View style={[styles.kpiGrid, isDesktop && styles.kpiGridDesktop]}>
-          <View style={styles.kpiCard}>
-            <Text style={styles.kpiLabel}>Total Spent</Text>
-            <Text style={styles.kpiValue}>
+        {/* 4-Card KPI Summary Strip (compact 1-row on mobile, 4-col on desktop) */}
+        <View
+          style={[
+            styles.kpiGrid,
+            isDesktop ? styles.kpiGridDesktop : styles.kpiGridMobile,
+          ]}
+        >
+          <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
+            <Text
+              style={[styles.kpiLabel, !isDesktop && styles.kpiLabelMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              Total Spent
+            </Text>
+            <Text
+              style={[styles.kpiValue, !isDesktop && styles.kpiValueMobile]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               ₹{totalAmount.toLocaleString("en-IN")}
             </Text>
-            <Text style={styles.kpiMeta}>
-              {bills.length} {bills.length === 1 ? "bill" : "bills"} tracked
+            <Text
+              style={[styles.kpiMeta, !isDesktop && styles.kpiMetaMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {bills.length} {bills.length === 1 ? "bill" : "bills"}
+              {isDesktop ? " tracked" : ""}
             </Text>
           </View>
 
-          <View style={styles.kpiCard}>
-            <Text style={styles.kpiLabel}>Pending Due</Text>
-            <Text style={styles.kpiValue}>
+          <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
+            <Text
+              style={[styles.kpiLabel, !isDesktop && styles.kpiLabelMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              Pending Due
+            </Text>
+            <Text
+              style={[styles.kpiValue, !isDesktop && styles.kpiValueMobile]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               ₹{pendingAmount.toLocaleString("en-IN")}
             </Text>
-            <Text style={styles.kpiMeta}>
-              {upcomingCount} with due dates
+            <Text
+              style={[styles.kpiMeta, !isDesktop && styles.kpiMetaMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {upcomingCount} {isDesktop ? "with due dates" : "due"}
             </Text>
           </View>
 
           <View
             style={[
               styles.kpiCard,
+              !isDesktop && styles.kpiCardMobile,
               avoidedFees > 0 && styles.kpiCardSaved,
             ]}
           >
-            <Text style={styles.kpiLabel}>Late Fees Avoided</Text>
-            <Text style={[styles.kpiValue, styles.kpiValueSage]}>
+            <Text
+              style={[styles.kpiLabel, !isDesktop && styles.kpiLabelMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {isDesktop ? "Late Fees Avoided" : "Fees Avoided"}
+            </Text>
+            <Text
+              style={[
+                styles.kpiValue,
+                styles.kpiValueSage,
+                !isDesktop && styles.kpiValueMobile,
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               ₹{avoidedFees.toLocaleString("en-IN")}
             </Text>
-            <Text style={styles.kpiMeta}>
-              {avoidedFees > 0 ? "Paid before due date" : "Save More Money"}
+            <Text
+              style={[styles.kpiMeta, !isDesktop && styles.kpiMetaMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {isDesktop
+                ? avoidedFees > 0
+                  ? "Paid before due date"
+                  : "Save More Money"
+                : avoidedFees > 0
+                  ? "Saved"
+                  : "On track"}
             </Text>
           </View>
 
-          <View style={styles.kpiCard}>
-            <Text style={styles.kpiLabel}>Budget Remaining</Text>
-            <Text style={styles.kpiValue}>
+          <View style={[styles.kpiCard, !isDesktop && styles.kpiCardMobile]}>
+            <Text
+              style={[styles.kpiLabel, !isDesktop && styles.kpiLabelMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {isDesktop ? "Budget Remaining" : "Budget Left"}
+            </Text>
+            <Text
+              style={[styles.kpiValue, !isDesktop && styles.kpiValueMobile]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+            >
               ₹{budgetRemaining.toLocaleString("en-IN")}
             </Text>
-            <Text style={styles.kpiMeta}>
-              {budgetUsedPct}% of ₹{monthlyBudget.toLocaleString("en-IN")}
+            <Text
+              style={[styles.kpiMeta, !isDesktop && styles.kpiMetaMobile]}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {isDesktop
+                ? `${budgetUsedPct}% of ₹${monthlyBudget.toLocaleString("en-IN")}`
+                : `${budgetUsedPct}% used`}
             </Text>
           </View>
         </View>
@@ -1230,8 +1704,9 @@ export function HomeScreen({
             <View
               style={[
                 styles.unifiedCell,
-                isDesktop && styles.unifiedCellLeftBorder,
-                !isDesktop && styles.unifiedCellBottomBorder,
+                isDesktop
+                  ? [styles.unifiedCellDesktop, styles.unifiedCellLeftBorder]
+                  : [styles.unifiedCellMobile, styles.unifiedCellBottomBorder],
               ]}
             >
             <View style={styles.composerHead}>
@@ -1393,12 +1868,15 @@ export function HomeScreen({
               <View style={styles.bottomSpeakCenter}>
                 <Pressable
                   onPress={() => {
-                    setShowVoicePanel((prev) => {
-                      const next = !prev;
-                      if (!next) stopVoiceListening();
-                      return next;
-                    });
-                    setShowPasteBox(false);
+                    if (showVoicePanel) {
+                      latestWebTranscriptRef.current = "";
+                      void stopVoiceListening();
+                      setShowVoicePanel(false);
+                    } else {
+                      setShowVoicePanel(true);
+                      setShowPasteBox(false);
+                      void startVoiceListening();
+                    }
                   }}
                   accessibilityLabel="Speak a daily expense"
                   style={({ pressed }) => [
@@ -1429,10 +1907,11 @@ export function HomeScreen({
                 <View style={styles.voicePanel}>
                   <View style={styles.voicePanelTop}>
                     <Pressable
+                      disabled={transcribingVoice}
                       onPress={() =>
-                        isListeningVoice
+                        void (isListeningVoice
                           ? stopVoiceListening()
-                          : startVoiceListening()
+                          : startVoiceListening())
                       }
                       style={({ pressed }) => [
                         styles.micBtn,
@@ -1440,7 +1919,15 @@ export function HomeScreen({
                         pressed && styles.pressedOpacity,
                       ]}
                     >
-                      {isListeningVoice ? (
+                      {transcribingVoice ? (
+                        <>
+                          <ActivityIndicator
+                            size="small"
+                            color={COLORS.accentInk}
+                          />
+                          <Text style={styles.micBtnText}>Transcribing…</Text>
+                        </>
+                      ) : isListeningVoice ? (
                         <>
                           <AudioWaveform color={COLORS.accentInk} size={13} />
                           <Text style={styles.micBtnText}>
@@ -1504,18 +1991,52 @@ export function HomeScreen({
               )}
             </View>
 
-            {isBusy && (
-              <View style={styles.progressStrip}>
-                <ActivityIndicator color={COLORS.accent} size="small" />
-                <Text style={styles.progressText}>
-                  {LOADING_STEPS.map((step, idx) =>
-                    idx === loadingStep
-                      ? step
-                      : idx < loadingStep
-                        ? `✓ ${step}`
-                        : step,
-                  ).join("  →  ")}
-                </Text>
+            {isBusy && loadingStep !== null && (
+              <View style={styles.progressCard}>
+                {LOADING_STEPS.map((step, idx) => {
+                  const isDone = idx < loadingStep;
+                  const isCurrent = idx === loadingStep;
+                  return (
+                    <View key={step} style={styles.progressStepRow}>
+                      <View style={styles.progressStepIcon}>
+                        {isDone ? (
+                          <Ionicons
+                            name="checkmark-circle"
+                            size={18}
+                            color={COLORS.sage}
+                          />
+                        ) : isCurrent ? (
+                          <ActivityIndicator
+                            color={COLORS.accent}
+                            size="small"
+                          />
+                        ) : (
+                          <View style={styles.progressStepDot}>
+                            <Text style={styles.progressStepNum}>
+                              {idx + 1}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text
+                        style={[
+                          styles.progressStepText,
+                          isDone && styles.progressStepTextDone,
+                          isCurrent && styles.progressStepTextActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {step.replace(/^\d+\.\s*/, "")}
+                      </Text>
+                      {isDone && (
+                        <Text style={styles.progressDoneTag}>Done</Text>
+                      )}
+                      {isCurrent && (
+                        <Text style={styles.progressActiveTag}>Running</Text>
+                      )}
+                    </View>
+                  );
+                })}
               </View>
             )}
 
@@ -1532,7 +2053,14 @@ export function HomeScreen({
           </View>
 
           {/* Top-Right: Total Spent & Voice Summary */}
-          <View style={[styles.unifiedCell, isDesktop && styles.colHalf]}>
+          <View
+            style={[
+              styles.unifiedCell,
+              isDesktop
+                ? [styles.unifiedCellDesktop, styles.colHalf]
+                : styles.unifiedCellMobile,
+            ]}
+          >
             <View style={styles.previewTop}>
               <View>
                 <Text style={styles.eyebrow}>Total spent</Text>
@@ -1692,15 +2220,31 @@ export function HomeScreen({
               )}
             </View>
 
-            <View style={styles.quoteStrip}>
-              <Text
-                style={
-                  summaryTranscript ? styles.quoteText : styles.quotePlaceholder
-                }
-              >
-                {summaryTranscript ??
-                  `Tap "Listen in ${activeLangOption.label}" to hear a natural spoken summary of your total spending, items, and merchants.`}
-              </Text>
+            <View
+              style={[
+                styles.quoteStrip,
+                summaryTranscript && styles.quoteStripActive,
+              ]}
+            >
+              {summaryTranscript ? (
+                <Text style={styles.quoteText}>
+                  {summaryTranscript
+                    .split(/(\b\d[\d,]*(?:\.\d+)?\s*(?:rupees|rupaye|bills?|din)?|₹\s*\d[\d,]*(?:\.\d+)?)/gi)
+                    .map((part, idx) =>
+                      /^(?:\d[\d,]*|₹)/.test(part) ? (
+                        <Text key={idx} style={styles.quoteHighlight}>
+                          {part}
+                        </Text>
+                      ) : (
+                        part
+                      ),
+                    )}
+                </Text>
+              ) : (
+                <Text style={styles.quotePlaceholder}>
+                  {`Tap "Listen in ${activeLangOption.label}" to hear a natural spoken summary of your total spending, items, and merchants.`}
+                </Text>
+              )}
             </View>
 
             {/* Ask About My Bills Bar */}
@@ -1716,10 +2260,41 @@ export function HomeScreen({
                   onChangeText={setAskQuery}
                   onSubmitEditing={() => void handleAskBills()}
                   returnKeyType="send"
-                  placeholder="Ask: Which bill is due first?"
+                  placeholder={
+                    isListeningAsk
+                      ? "Listening… speak your question"
+                      : transcribingAsk
+                        ? "Transcribing question…"
+                        : "Ask: Which bill is due first?"
+                  }
                   placeholderTextColor={COLORS.muted}
                   style={styles.askInput}
                 />
+                <Pressable
+                  disabled={transcribingAsk || askLoading}
+                  onPress={() =>
+                    void (isListeningAsk
+                      ? stopAskVoice(true)
+                      : startAskVoice())
+                  }
+                  accessibilityLabel="Speak a question about your bills"
+                  style={[
+                    styles.askMicBtn,
+                    isListeningAsk && styles.askMicBtnActive,
+                  ]}
+                >
+                  {transcribingAsk ? (
+                    <ActivityIndicator size="small" color={COLORS.accent} />
+                  ) : isListeningAsk ? (
+                    <AudioWaveform color={COLORS.accentInk} size={13} />
+                  ) : (
+                    <Ionicons
+                      name="mic-outline"
+                      size={15}
+                      color={COLORS.accent}
+                    />
+                  )}
+                </Pressable>
                 <Pressable
                   disabled={askLoading || !askQuery.trim()}
                   onPress={() => void handleAskBills()}
@@ -1758,8 +2333,9 @@ export function HomeScreen({
           <View
             style={[
               styles.unifiedCell,
-              isDesktop && styles.unifiedCellLeftBorder,
-              !isDesktop && styles.unifiedCellBottomBorder,
+              isDesktop
+                ? [styles.unifiedCellDesktop, styles.unifiedCellLeftBorder]
+                : [styles.unifiedCellMobile, styles.unifiedCellBottomBorder],
             ]}
           >
             <View style={styles.secondaryCardHead}>
@@ -1814,7 +2390,14 @@ export function HomeScreen({
           </View>
 
           {/* Bottom-Right: Upcoming Due Soon & Recent Bills */}
-          <View style={[styles.unifiedCell, isDesktop && styles.colHalf]}>
+          <View
+            style={[
+              styles.unifiedCell,
+              isDesktop
+                ? [styles.unifiedCellDesktop, styles.colHalf]
+                : styles.unifiedCellMobile,
+            ]}
+          >
             <Text style={styles.cardTitle}>Upcoming Due Soon</Text>
             {upcomingDueBills.length === 0 ? (
               <View style={styles.emptyHelperRow}>
@@ -2243,13 +2826,36 @@ export function HomeScreen({
                               </Text>
                             </View>
                           )}
-                          {bill.notificationId && !bill.paid && (
-                            <View style={styles.sagePill}>
-                              <Text style={styles.sagePillText}>
-                                Reminder on
-                              </Text>
-                            </View>
-                          )}
+                          {bill.notificationId &&
+                            !bill.paid &&
+                            (() => {
+                              const remMs = bill.reminderAt
+                                ? new Date(bill.reminderAt).getTime()
+                                : NaN;
+                              const isDelivered =
+                                Number.isFinite(remMs) && remMs <= nowMs;
+                              return (
+                                <View
+                                  style={
+                                    isDelivered
+                                      ? styles.sagePill
+                                      : styles.activeRemPill
+                                  }
+                                >
+                                  <Text
+                                    style={
+                                      isDelivered
+                                        ? styles.sagePillText
+                                        : styles.activeRemPillText
+                                    }
+                                  >
+                                    {isDelivered
+                                      ? "Delivered"
+                                      : "Reminder active"}
+                                  </Text>
+                                </View>
+                              );
+                            })()}
                           {bill.paid && (
                             <View style={styles.sagePill}>
                               <Text style={styles.sagePillText}>Paid</Text>
@@ -2416,27 +3022,31 @@ export function HomeScreen({
           <View style={styles.floatingDock}>
             {(
               [
-                { key: "overview", label: "Home", icon: "home-outline" },
-                {
-                  key: "ledger",
-                  label: `Ledger (${bills.length})`,
-                  icon: "receipt-outline",
-                },
-                {
-                  key: "reminders",
-                  label: `Reminders (${upcomingCount})`,
-                  icon: "calendar-outline",
-                },
-                {
-                  key: "pipeline",
-                  label: "AI Pipeline",
-                  icon: "git-network-outline",
-                },
-                {
-                  key: "faq",
-                  label: "FAQ",
-                  icon: "help-circle-outline",
-                },
+              {
+                key: "overview",
+                label: "Home",
+                icon: "home-outline",
+              },
+              {
+                key: "ledger",
+                label: `Ledger (${bills.length})`,
+                icon: "receipt-outline",
+              },
+              {
+                key: "reminders",
+                label: `Alerts (${upcomingCount})`,
+                icon: "calendar-outline",
+              },
+              {
+                key: "pipeline",
+                label: "AI",
+                icon: "git-network-outline",
+              },
+              {
+                key: "faq",
+                label: "FAQ",
+                icon: "help-circle-outline",
+              },
               ] as const
             ).map((tab) => {
               const active = activeTab === tab.key;
@@ -2444,11 +3054,14 @@ export function HomeScreen({
                 <Pressable
                   key={tab.key}
                   onPress={() => scrollToSection(tab.key)}
+                  hitSlop={4}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
                   style={[styles.dockItem, active && styles.dockItemActive]}
                 >
                   <Ionicons
                     name={tab.icon}
-                    size={15}
+                    size={16}
                     color={active ? COLORS.accentInk : COLORS.muted}
                   />
                   <Text
@@ -2492,10 +3105,10 @@ const styles = StyleSheet.create({
     flexGrow: 1,
   },
   contentColumn: {
-    paddingHorizontal: 18,
-    paddingTop: 14,
-    paddingBottom: 120,
-    gap: 16,
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 88,
+    gap: 12,
     zIndex: 1,
   },
   contentColumnDesktop: {
@@ -2516,12 +3129,22 @@ const styles = StyleSheet.create({
     borderBottomColor: "#EAE5DC",
     zIndex: 30,
   },
+  stickyHeaderShellMobile: {
+    height: undefined,
+    minHeight: 58,
+    paddingTop: Platform.OS === "android" ? 18 : 10,
+    paddingBottom: 10,
+  },
   topBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 16,
     paddingHorizontal: 18,
+  },
+  topBarMobile: {
+    paddingHorizontal: 12,
+    gap: 8,
   },
   topBarDesktop: {
     maxWidth: 1140,
@@ -2618,6 +3241,17 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accent,
     alignItems: "center",
     justifyContent: "center",
+  },
+  askMicBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: COLORS.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  askMicBtnActive: {
+    backgroundColor: COLORS.sage,
   },
   askAnswerText: {
     color: COLORS.accent,
@@ -3068,6 +3702,12 @@ const styles = StyleSheet.create({
   kpiGrid: {
     gap: 10,
   },
+  kpiGridMobile: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    justifyContent: "space-between",
+    gap: 6,
+  },
   kpiGridDesktop: {
     flexDirection: "row",
     gap: 12,
@@ -3083,11 +3723,22 @@ const styles = StyleSheet.create({
     gap: 4,
     ...SOFT_SHADOW,
   },
+  kpiCardMobile: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 11,
+    paddingHorizontal: 7,
+    paddingVertical: 8,
+    gap: 2,
+  },
   kpiLabel: {
     color: COLORS.muted,
     fontSize: 12,
     fontWeight: "600",
     fontFamily: FONTS.body,
+  },
+  kpiLabelMobile: {
+    fontSize: 9.5,
   },
   kpiValue: {
     color: COLORS.ink,
@@ -3095,6 +3746,10 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     fontFamily: FONTS.mono,
     letterSpacing: -0.5,
+  },
+  kpiValueMobile: {
+    fontSize: 13.5,
+    letterSpacing: -0.4,
   },
   kpiValueSage: {
     color: COLORS.sage,
@@ -3104,13 +3759,20 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontFamily: FONTS.body,
   },
+  kpiMetaMobile: {
+    fontSize: 9,
+  },
   brandWrap: { flexDirection: "row", alignItems: "center", gap: 10 },
+  brandWrapMobile: { gap: 6, flexShrink: 1 },
   wordmark: {
     color: COLORS.ink,
     fontSize: 20,
     fontWeight: "800",
     fontFamily: FONTS.display,
     letterSpacing: -0.5,
+  },
+  wordmarkMobile: {
+    fontSize: 17.5,
   },
   badgePill: {
     backgroundColor: COLORS.accentSoft,
@@ -3271,13 +3933,18 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
     gap: 10,
   },
+  dashboardHeaderMobile: {
+    paddingTop: 4,
+    paddingBottom: 4,
+    gap: 5,
+  },
   dashboardTitle: {
     color: COLORS.ink,
-    fontSize: 32,
-    lineHeight: 38,
+    fontSize: 26,
+    lineHeight: 32,
     fontWeight: "800",
     fontFamily: FONTS.display,
-    letterSpacing: -0.9,
+    letterSpacing: -0.7,
     textAlign: "center",
   },
   dashboardTitleDesktop: {
@@ -3324,9 +3991,18 @@ const styles = StyleSheet.create({
     alignItems: "stretch",
   },
   unifiedCell: {
-    flex: 1,
     padding: 24,
     gap: 14,
+  },
+  unifiedCellDesktop: {
+    flex: 1,
+  },
+  unifiedCellMobile: {
+    flexGrow: 0,
+    flexShrink: 0,
+    flexBasis: "auto",
+    padding: 16,
+    gap: 11,
   },
   unifiedCellLeftBorder: {
     borderRightWidth: 1,
@@ -3490,21 +4166,76 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.body,
   },
 
-  progressStrip: {
+  progressCard: {
+    backgroundColor: COLORS.recessed,
+    borderColor: COLORS.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    gap: 8,
+  },
+  progressStepRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    backgroundColor: COLORS.surface,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
   },
-  progressText: {
-    color: COLORS.ink,
-    fontSize: 12.5,
+  progressStepIcon: {
+    width: 20,
+    height: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  progressStepDot: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  progressStepNum: {
+    fontSize: 10.5,
+    fontWeight: "700",
+    color: COLORS.muted,
+    fontFamily: FONTS.mono,
+  },
+  progressStepText: {
+    flex: 1,
+    color: COLORS.muted,
+    fontSize: 13,
     fontWeight: "500",
     fontFamily: FONTS.body,
-    flex: 1,
+  },
+  progressStepTextDone: {
+    color: COLORS.sage,
+    fontWeight: "600",
+  },
+  progressStepTextActive: {
+    color: COLORS.ink,
+    fontWeight: "700",
+  },
+  progressDoneTag: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: COLORS.sage,
+    backgroundColor: COLORS.sageBg,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    fontFamily: FONTS.body,
+  },
+  progressActiveTag: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: COLORS.accent,
+    backgroundColor: COLORS.accentSoft,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    fontFamily: FONTS.body,
   },
   errorCard: {
     flexDirection: "row",
@@ -3706,12 +4437,25 @@ const styles = StyleSheet.create({
     borderColor: COLORS.line,
     borderWidth: 1,
     borderRadius: 12,
-    padding: 13,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
+  },
+  quoteStripActive: {
+    backgroundColor: COLORS.card,
+    borderLeftWidth: 3,
+    borderLeftColor: COLORS.accent,
   },
   quoteText: {
     color: COLORS.ink,
-    fontSize: 13.5,
-    lineHeight: 21,
+    fontSize: 14.5,
+    fontWeight: "600",
+    lineHeight: 22.5,
+    letterSpacing: -0.1,
+    fontFamily: FONTS.body,
+  },
+  quoteHighlight: {
+    color: COLORS.accent,
+    fontWeight: "800",
     fontFamily: FONTS.body,
   },
   quotePlaceholder: {
@@ -3908,6 +4652,18 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     fontFamily: FONTS.body,
   },
+  activeRemPill: {
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  activeRemPillText: {
+    color: COLORS.accent,
+    fontSize: 11,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+  },
   billRight: { alignItems: "flex-end", gap: 5 },
   billAmount: {
     color: COLORS.ink,
@@ -3941,9 +4697,11 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 0,
     right: 0,
-    bottom: 18,
+    bottom: 14,
     alignItems: "center",
-    paddingHorizontal: 14,
+    paddingHorizontal: 10,
+    zIndex: 50,
+    elevation: 12,
   },
   floatingDock: {
     flexDirection: "row",
@@ -3953,21 +4711,22 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 999,
     padding: 5,
-    gap: 4,
+    gap: 3,
     ...SOFT_SHADOW,
   },
   dockItem: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 13,
-    paddingVertical: 9,
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    minHeight: 40,
     borderRadius: 999,
   },
   dockItemActive: { backgroundColor: COLORS.accent },
   dockText: {
     color: COLORS.muted,
-    fontSize: 12.5,
+    fontSize: 11.5,
     fontWeight: "600",
     fontFamily: FONTS.body,
   },

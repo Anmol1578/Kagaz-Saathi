@@ -996,11 +996,17 @@ export async function askAboutBillsWithSarvam105B(
   const qLower = normalizeDevanagariDigits(cleanQ).toLowerCase();
   const hasAny = (words: string[]) => words.some((w) => qLower.includes(w));
 
-  let deterministicAnswer = `Aapke ${validBills.length} bills ka total kharcha ${totalAmount.toLocaleString("en-IN")} rupaye hai (sabse bada: ${highestBill.merchant} ₹${getAmt(highestBill).toLocaleString("en-IN")}, sabse chhota: ${lowestBill.merchant} ₹${getAmt(lowestBill).toLocaleString("en-IN")}).`;
+  const categoryTotals: Record<string, number> = {};
+  for (const b of validBills) {
+    const cat = b.category || "Other";
+    categoryTotals[cat] = (categoryTotals[cat] ?? 0) + getAmt(b);
+  }
+
+  let deterministicAnswer = `Aapke ${validBills.length} bills ka total kharcha ${totalAmount.toLocaleString("en-IN")} rupees hai (sabse bada: ${highestBill.merchant} ₹${getAmt(highestBill).toLocaleString("en-IN")}, sabse chhota: ${lowestBill.merchant} ₹${getAmt(lowestBill).toLocaleString("en-IN")}).`;
 
   // 0. Numeric threshold comparison: e.g. "10k se upper", "5000 se zyada", "above 1000", "under 500", "1000 se kam"
   const thresholdMatch = qLower.match(
-    /(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|hazaar|hazar|lakh|lac)?\b/i,
+    /(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|hazaar|hazar|lakh|lac|हज़ार|हजार|लाख)?\b/i,
   );
   const isUpper = hasAny([
     "upper",
@@ -1017,6 +1023,7 @@ export async function askAboutBillsWithSarvam105B(
     "ज्यादा",
     "ऊपर",
     "अधिक",
+    "बड़ा",
     ">",
   ]);
   const isLower = hasAny([
@@ -1030,14 +1037,19 @@ export async function askAboutBillsWithSarvam105B(
     "se chota",
     "कम",
     "नीचे",
+    "छोटा",
     "<",
   ]);
 
   if (thresholdMatch && (isUpper || isLower)) {
     let threshold = Number(thresholdMatch[1].replace(/,/g, ""));
     const unit = thresholdMatch[2]?.toLowerCase();
-    if (unit === "k" || unit === "hazaar" || unit === "hazar") threshold *= 1000;
-    if (unit === "lakh" || unit === "lac") threshold *= 100_000;
+    if (unit === "k" || unit === "hazaar" || unit === "hazar" || unit === "हज़ार" || unit === "हजार") {
+      threshold *= 1000;
+    }
+    if (unit === "lakh" || unit === "lac" || unit === "लाख") {
+      threshold *= 100_000;
+    }
 
     const matched = validBills
       .filter((b) => (isUpper ? getAmt(b) > threshold : getAmt(b) < threshold))
@@ -1045,13 +1057,13 @@ export async function askAboutBillsWithSarvam105B(
 
     const dirLabel = isUpper ? "se upar" : "se kam";
     if (matched.length === 0) {
-      deterministicAnswer = `${threshold.toLocaleString("en-IN")} rupaye ${dirLabel} koi bhi bill nahi hai.`;
+      deterministicAnswer = `${threshold.toLocaleString("en-IN")} rupees ${dirLabel} koi bhi bill nahi hai.`;
     } else {
       const list = matched
         .slice(0, 5)
         .map((b) => `${b.item} (${b.merchant}) ₹${getAmt(b).toLocaleString("en-IN")}`)
         .join(", ");
-      deterministicAnswer = `${threshold.toLocaleString("en-IN")} rupaye ${dirLabel} ${matched.length} ${matched.length === 1 ? "bill hai" : "bills hain"}: ${list}.`;
+      deterministicAnswer = `${threshold.toLocaleString("en-IN")} rupees ${dirLabel} ${matched.length} ${matched.length === 1 ? "bill hai" : "bills hain"}: ${list}.`;
     }
   }
   // 1. Smallest / lowest / cheapest bill
@@ -1069,9 +1081,12 @@ export async function askAboutBillsWithSarvam105B(
       "sasta",
       "less",
       "lowest price",
+      "सबसे छोटा",
+      "सबसे कम",
+      "सस्ता",
     ])
   ) {
-    deterministicAnswer = `Sabse chhota bill ${lowestBill.merchant} ka ${lowestBill.item} hai, jiski raqam ${getAmt(lowestBill).toLocaleString("en-IN")} rupaye hai.`;
+    deterministicAnswer = `Sabse chhota bill ${lowestBill.merchant} ka ${lowestBill.item} hai, jiski raqam ${getAmt(lowestBill).toLocaleString("en-IN")} rupees hai.`;
   }
   // 2. Highest / biggest / most expensive bill
   else if (
@@ -1088,73 +1103,80 @@ export async function askAboutBillsWithSarvam105B(
       "jyada",
       "bada",
       "mehenga",
+      "सबसे बड़ा",
+      "सबसे ज्यादा",
+      "महंगा",
     ])
   ) {
-    deterministicAnswer = `Sabse bada bill ${highestBill.merchant} ka ${highestBill.item} hai, jiski raqam ${getAmt(highestBill).toLocaleString("en-IN")} rupaye hai.`;
+    deterministicAnswer = `Sabse bada bill ${highestBill.merchant} ka ${highestBill.item} hai, jiski raqam ${getAmt(highestBill).toLocaleString("en-IN")} rupees hai.`;
   }
   // 3. Soonest due date
   else if (
-    hasAny(["due", "first", "next", "soon", "deadline", "pehle", "jaldi", "kab", "last date"])
+    hasAny([
+      "due",
+      "first",
+      "next",
+      "soon",
+      "deadline",
+      "pehle",
+      "jaldi",
+      "kab",
+      "last date",
+      "पहले",
+      "कब",
+      "तारीख",
+      "अंतिम",
+    ])
   ) {
     if (dueBills.length > 0) {
       const soonest = dueBills[0];
       const fee = estimateLateFeeRs(soonest);
       deterministicAnswer =
         fee > 0
-          ? `Sabse pehle ${soonest.merchant} ka ${getAmt(soonest).toLocaleString("en-IN")} rupaye ka bill ${soonest.dueDate} ko due hai; samay par bharne se ${fee.toLocaleString("en-IN")} rupaye late fee bachegi.`
-          : `Sabse pehle ${soonest.merchant} ka ${getAmt(soonest).toLocaleString("en-IN")} rupaye ka bill ${soonest.dueDate} ko due hai.`;
+          ? `Sabse pehle ${soonest.merchant} ka ${getAmt(soonest).toLocaleString("en-IN")} rupees ka bill ${soonest.dueDate} ko due hai; samay par bharne se ${fee.toLocaleString("en-IN")} rupees late fee bachegi.`
+          : `Sabse pehle ${soonest.merchant} ka ${getAmt(soonest).toLocaleString("en-IN")} rupees ka bill ${soonest.dueDate} ko due hai.`;
     } else {
       deterministicAnswer = "Abhi kisi bhi unpaid bill par due date set nahi hai.";
     }
   }
   // 4. Paid vs pending / unpaid
-  else if (hasAny(["unpaid", "pending", "remaining", "baki", "left"])) {
-    deterministicAnswer = `${unpaidBills.length} bill pending hain, jinka total ${pendingTotal.toLocaleString("en-IN")} rupaye hai.`;
-  } else if (hasAny(["paid", "done", "clear", "bhar diya"])) {
-    deterministicAnswer = `${paidBills.length} bill paid hain, jinka total ${paidTotal.toLocaleString("en-IN")} rupaye hai.`;
+  else if (hasAny(["unpaid", "pending", "remaining", "baki", "left", "बाकी", "बकाया"])) {
+    deterministicAnswer = `${unpaidBills.length} bill pending hain, jinka total ${pendingTotal.toLocaleString("en-IN")} rupees hai.`;
+  } else if (hasAny(["paid", "done", "clear", "bhar diya", "भरा", "चुका"])) {
+    deterministicAnswer = `${paidBills.length} bill paid hain, jinka total ${paidTotal.toLocaleString("en-IN")} rupees hai.`;
   }
   // 5. Late fees / penalty
-  else if (hasAny(["late", "fee", "penalty", "surcharge", "fine"])) {
+  else if (hasAny(["late", "fee", "penalty", "surcharge", "fine", "जुर्माना", "लेन"])) {
     const risk = unpaidBills.reduce((s, b) => s + estimateLateFeeRs(b), 0);
     deterministicAnswer =
       risk > 0
-        ? `Time par unpaid bills na bharne par lagbhag ${risk.toLocaleString("en-IN")} rupaye late fee lag sakti hai.`
+        ? `Time par unpaid bills na bharne par lagbhag ${risk.toLocaleString("en-IN")} rupees late fee lag sakti hai.`
         : "Abhi kisi unpaid bill par late penalty nahi hai.";
   }
   // 6. Average bill
-  else if (hasAny(["average", "avg", "mean", "ausat"])) {
-    deterministicAnswer = `Aapke ${validBills.length} bills ka average kharcha ${avgAmount.toLocaleString("en-IN")} rupaye hai.`;
+  else if (hasAny(["average", "avg", "mean", "ausat", "औसत"])) {
+    deterministicAnswer = `Aapke ${validBills.length} bills ka average kharcha ${avgAmount.toLocaleString("en-IN")} rupees hai.`;
   }
   // 7. Count / how many
-  else if (hasAny(["how many", "count", "kitne", "number of"])) {
+  else if (hasAny(["how many", "count", "kitne", "number of", "कितने", "कुल बिल"])) {
     deterministicAnswer = `Aapke ledger mein total ${validBills.length} bills hain (${unpaidBills.length} pending, ${paidBills.length} paid).`;
   }
   // 8. Category queries
-  else if (hasAny(["utility", "utilities", "bijli", "electricity", "water", "gas", "wifi"])) {
-    const utilTotal = validBills
-      .filter((b) => b.category === "Utility")
-      .reduce((s, b) => s + getAmt(b), 0);
-    deterministicAnswer = `Utilities par aapka total kharcha ${utilTotal.toLocaleString("en-IN")} rupaye hai.`;
-  } else if (hasAny(["grocery", "groceries", "ration", "kirana", "food"])) {
-    const total = validBills
-      .filter((b) => b.category === "Grocery")
-      .reduce((s, b) => s + getAmt(b), 0);
-    deterministicAnswer = `Grocery par aapka total kharcha ${total.toLocaleString("en-IN")} rupaye hai.`;
-  } else if (hasAny(["medical", "pharmacy", "medicine", "dawai", "health", "hospital"])) {
-    const total = validBills
-      .filter((b) => b.category === "Medical")
-      .reduce((s, b) => s + getAmt(b), 0);
-    deterministicAnswer = `Medical aur pharmacy par aapka total kharcha ${total.toLocaleString("en-IN")} rupaye hai.`;
-  } else if (hasAny(["shopping", "amazon", "flipkart", "clothes"])) {
-    const total = validBills
-      .filter((b) => b.category === "Shopping")
-      .reduce((s, b) => s + getAmt(b), 0);
-    deterministicAnswer = `Shopping par aapka total kharcha ${total.toLocaleString("en-IN")} rupaye hai.`;
-  } else if (hasAny(["rent", "kiraya", "house"])) {
-    const total = validBills
-      .filter((b) => b.category === "Rent")
-      .reduce((s, b) => s + getAmt(b), 0);
-    deterministicAnswer = `Rent par aapka total kharcha ${total.toLocaleString("en-IN")} rupaye hai.`;
+  else if (hasAny(["utility", "utilities", "bijli", "electricity", "water", "gas", "wifi", "बिजली", "पानी", "गैस"])) {
+    const utilTotal = categoryTotals.Utility ?? 0;
+    deterministicAnswer = `Utilities par aapka total kharcha ${utilTotal.toLocaleString("en-IN")} rupees hai.`;
+  } else if (hasAny(["grocery", "groceries", "ration", "kirana", "food", "राशन", "किराना", "सब्जी", "दूध"])) {
+    const total = categoryTotals.Grocery ?? 0;
+    deterministicAnswer = `Grocery par aapka total kharcha ${total.toLocaleString("en-IN")} rupees hai.`;
+  } else if (hasAny(["medical", "pharmacy", "medicine", "dawai", "health", "hospital", "दवाई", "मेडिकल"])) {
+    const total = categoryTotals.Medical ?? 0;
+    deterministicAnswer = `Medical aur pharmacy par aapka total kharcha ${total.toLocaleString("en-IN")} rupees hai.`;
+  } else if (hasAny(["shopping", "amazon", "flipkart", "clothes", "कपड़े", "शॉपिंग"])) {
+    const total = categoryTotals.Shopping ?? 0;
+    deterministicAnswer = `Shopping par aapka total kharcha ${total.toLocaleString("en-IN")} rupees hai.`;
+  } else if (hasAny(["rent", "kiraya", "house", "किराया"])) {
+    const total = categoryTotals.Rent ?? 0;
+    deterministicAnswer = `Rent par aapka total kharcha ${total.toLocaleString("en-IN")} rupees hai.`;
   }
   // 9. List all bills
   else if (hasAny(["list", "all bills", "show", "saare", "sare", "compare"])) {
@@ -1220,6 +1242,7 @@ export async function askAboutBillsWithSarvam105B(
     averageAmount: avgAmount,
     paidTotal,
     pendingTotal,
+    categoryTotals,
     lowestBill: {
       merchant: lowestBill.merchant,
       item: lowestBill.item,
@@ -1376,7 +1399,30 @@ function normalizeDevanagariDigits(input: string): string {
     "८": "8",
     "९": "9",
   };
-  return input.replace(/[०-९]/g, (d) => map[d] ?? d);
+  let out = input.replace(/[०-९]/g, (d) => map[d] ?? d);
+
+  // Convert common spoken Hindi/English number words to digits for better STT capture
+  const numberWords: Array<[RegExp, string]> = [
+    [/(?<=^|\s)(?:ek|one|एक)(?=\s|$)/gi, "1"],
+    [/(?<=^|\s)(?:do|two|दो)(?=\s|$)/gi, "2"],
+    [/(?<=^|\s)(?:paanch|panch|five|पांच|पाँच)(?=\s|$)/gi, "5"],
+    [/(?<=^|\s)(?:das|ten|दस)(?=\s|$)/gi, "10"],
+    [/(?<=^|\s)(?:pandrah|fifteen|पंद्रह)(?=\s|$)/gi, "15"],
+    [/(?<=^|\s)(?:bees|twenty|बीस)(?=\s|$)/gi, "20"],
+    [/(?<=^|\s)(?:pachees|pachis|twenty five|पच्चीस)(?=\s|$)/gi, "25"],
+    [/(?<=^|\s)(?:tees|thirty|तीस)(?=\s|$)/gi, "30"],
+    [/(?<=^|\s)(?:chalis|chalees|forty|चालीस)(?=\s|$)/gi, "40"],
+    [/(?<=^|\s)(?:pachas|pachaas|fifty|पचास)(?=\s|$)/gi, "50"],
+    [/(?<=^|\s)(?:saath|sath|sixty|साठ)(?=\s|$)/gi, "60"],
+    [/(?<=^|\s)(?:sattar|seventy|सत्तर)(?=\s|$)/gi, "70"],
+    [/(?<=^|\s)(?:assi|eighty|अस्सी)(?=\s|$)/gi, "80"],
+    [/(?<=^|\s)(?:nabbe|ninety|नब्बे)(?=\s|$)/gi, "90"],
+    [/(?<=^|\s)(?:sau|hundred|सौ)(?=\s|$)/gi, "100"],
+  ];
+  for (const [pattern, digit] of numberWords) {
+    out = out.replace(pattern, digit);
+  }
+  return out;
 }
 
 function parseVoiceExpenseFallback(transcript: string): Bill[] {
@@ -1698,6 +1744,48 @@ export function convertNumbersToEnglishSpeech(text: string): string {
     }
     return `${leadingSpace}${words}`;
   });
+}
+
+/**
+ * Transcribes spoken audio (e.g. from Expo Go mic recording) via Sarvam Speech-to-Text.
+ */
+export async function transcribeSpeechWithSarvam(
+  audioBuffer: Buffer,
+  filename: string,
+  mimeType: string,
+  lang: SupportedLanguage,
+): Promise<string> {
+  const apiKey = getApiKey();
+  const form = new FormData();
+  const blob = new Blob([new Uint8Array(audioBuffer)], {
+    type: mimeType || "audio/m4a",
+  });
+  form.append("file", blob, filename || "voice.m4a");
+  form.append("model", "saaras:v4");
+  form.append("mode", "codemix");
+  form.append("language_code", lang);
+
+  const response = await fetchWithTimeout(
+    `${SARVAM_BASE_URL}/speech-to-text`,
+    {
+      method: "POST",
+      headers: {
+        "api-subscription-key": apiKey,
+      },
+      body: form,
+    },
+    OCR_TIMEOUT_MS,
+  );
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(
+      `Sarvam Speech-to-Text failed (${response.status}): ${errText || response.statusText}`,
+    );
+  }
+
+  const data = (await response.json()) as { transcript?: string };
+  return data.transcript?.trim() ?? "";
 }
 
 /**
