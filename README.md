@@ -42,7 +42,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Document AI (`/doc-ai/v1/job/parse`)** | Async OCR for camera photos, images (`.jpg`, `.png`, `.webp`, `.heic`), and PDFs (`output_format: "md"`) | [`backend/src/services/sarvam.ts`](./backend/src/services/sarvam.ts) |
 | **Saaras (`saaras:v4`)** | Code-mixed (`mode: "codemix"`) speech-to-text for Expo Go native voice recording | [`backend/src/services/sarvam.ts`](./backend/src/services/sarvam.ts) |
-| **Sarvam 105B (`/v2/chat/completions`)** | Zod-validated bill JSON extraction, multi-item voice expense splitting, Ask AI Q&A, dynamic summaries | [`backend/src/services/sarvam.ts`](./backend/src/services/sarvam.ts) |
+| **Sarvam 105B (`/v2/chat/completions`)** | Zod-validated bill extraction, multi-item voice parsing, Ask AI Q&A, 22-tone summaries (`enable_thinking: false`, `LLM_TIMEOUT_MS = 20s`) | [`backend/src/services/sarvam.ts`](./backend/src/services/sarvam.ts) |
 | **Mayura (`mayura:v1`)** | Colloquial translation (`auto` → Hindi, Tamil, Telugu, Bengali, Marathi) with safe fallback | [`backend/src/services/sarvam.ts`](./backend/src/services/sarvam.ts) |
 | **Bulbul (`bulbul:v4-flash`)** | Streaming MP3 TTS (`aparna_hi_customer`, English number pronunciation, `0.9x`/`1x`/`1.15x` pace, 75-clip LRU cache) | [`backend/src/server.ts`](./backend/src/server.ts) |
 
@@ -51,10 +51,11 @@ flowchart LR
 ## Core Capabilities
 
 - **Every Bill Type Supported:** Camera capture (`Take photo`), file upload (`Upload bill / PDF`, up to 20 MB across JPG/PNG/WebP/HEIC/PDF/TXT), SMS/notice paste, manual entry, and 3 demo bills.
-- **Hands-Free Voice Expense Entry & Voice Q&A:** One-tap mic button with automatic silence stop, multi-item splitting, ledger saving, and spoken confirmation (`expo-audio` + `saaras:v4` on Expo Go; Web Speech API on Web).
+- **Hands-Free Voice Entry, Q&A & 22-Tone Summaries:** One-tap mic button with automatic silence stop (`expo-audio` + `saaras:v4` on Expo Go; Web Speech API on Web). **Listen** reads only unpaid bills across **22 rotating calm Hinglish tones** (plus **22 celebratory lines** when `₹0` is pending) without repeating `"Voice Entry"` or `"aur"`.
 - **Professional Calendar & 12h AM/PM Reminders:** Custom month calendar + 1-minute precision Hour/Min + **AM/PM** picker, Android high-priority notification channel + Web timer/notification fallback, and real-time **`Active`** / **`Delivered`** / **`×` Cancel** state synced with the ledger.
-- **Save More Money Insights:** Late-fee avoidance counter, one-tap **Mark paid**, category breakdown, monthly budget meter, and **Export CSV**.
-- **Isolated Guest Mode + Cloud Sync:** Guest mode stays strictly on-device (`AsyncStorage`) and never merges into signed-in accounts; signing in with **Clerk** (Email/Password + verification code, or Google OAuth on Web / EAS APK) syncs bills to **PostgreSQL via Prisma**.
+- **Save More Money Insights:** Live **Pending to pay** hero readout with green **`paid`** badge, late-fee avoidance counter, one-tap **Mark paid**, category breakdown, monthly budget meter, and **Export CSV**.
+- **Isolated Guest Mode + Cloud Sync + Instant Hydration:** Synchronous Web storage hydration (zero `₹0` or onboarding flash on refresh); Guest mode stays strictly on-device (`AsyncStorage`) and never merges into signed-in accounts; **Clerk** auth syncs bills to **PostgreSQL via Prisma** with ID deduplication.
+- **Production Hardening:** Per-IP API rate limiting (`120 req/min`), security headers (`nosniff`, `DENY`, `no-referrer`), bounded request/payload sizes, and sanitized upstream/DB errors.
 
 ---
 
@@ -75,8 +76,9 @@ Kagaz-Saathi/
 │           ├── billsStore.ts     # Prisma PostgreSQL store (getUserBills, saveUserBills)
 │           └── sarvam.test.ts    # Unit tests (5/5 passing)
 └── mobile/                       # Expo SDK 58 + React Native + Expo Web SPA (Vercel)
-    ├── App.tsx                   # Onboarding/Auth gate, Guest isolation, ClerkProvider, cloud sync
-    ├── app.json                  # Expo SDK 58 config, scheme "kagazsaathi", web metadata
+    ├── App.tsx                   # Onboarding/Auth gate, synchronous Web hydration, ClerkProvider, sync
+    ├── app.json                  # Expo SDK 58 config, scheme "kagazsaathi", custom icon/favicon & web metadata
+    ├── assets/                   # Custom origami bird logos, transparent 512x512 icon & 64x64 favicon
     ├── vercel.json               # Vercel SPA build (npx expo export -p web -> dist) & rewrites
     ├── .env.example              # EXPO_PUBLIC_API_URL, EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY
     └── src/
