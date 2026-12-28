@@ -619,7 +619,7 @@ Required JSON schema:
             },
           ],
           temperature: 0.2,
-          max_tokens: 700,
+          max_tokens: 1500,
         }),
       },
       LLM_TIMEOUT_MS,
@@ -634,11 +634,16 @@ Required JSON schema:
     }
 
     const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: string; reasoning_content?: string };
+      }>;
     };
-    const content = data.choices?.[0]?.message?.content;
+    const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
-      console.warn("[ANALYZE] sarvam-105b returned empty content, using fallback");
+      console.warn(
+        `[ANALYZE] sarvam-105b empty content (finish_reason=${data.choices?.[0]?.finish_reason}): ${JSON.stringify(data.choices?.[0]?.message).slice(0, 400)}`,
+      );
       return { bill: fallback, usedFallback: true };
     }
 
@@ -1014,7 +1019,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
             },
           ],
           temperature: 0.85,
-          max_tokens: 450,
+          max_tokens: 1200,
         }),
       },
       LLM_TIMEOUT_MS,
@@ -1029,11 +1034,16 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     }
 
     const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: string; reasoning_content?: string };
+      }>;
     };
     const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
-      console.warn("[SUMMARY] sarvam-105b returned empty content, using fallback");
+      console.warn(
+        `[SUMMARY] sarvam-105b empty content (finish_reason=${data.choices?.[0]?.finish_reason}): ${JSON.stringify(data.choices?.[0]?.message).slice(0, 400)}`,
+      );
       return { totalAmount, count, summaryText: fallbackSummary };
     }
 
@@ -1379,7 +1389,7 @@ export async function askAboutBillsWithSarvam105B(
             },
           ],
           temperature: 0.1,
-          max_tokens: 180,
+          max_tokens: 1000,
         }),
       },
       LLM_TIMEOUT_MS,
@@ -1394,11 +1404,16 @@ export async function askAboutBillsWithSarvam105B(
     }
 
     const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: string; reasoning_content?: string };
+      }>;
     };
     const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
-      console.warn("[ASK] sarvam-105b returned empty content, using fallback");
+      console.warn(
+        `[ASK] sarvam-105b empty content (finish_reason=${data.choices?.[0]?.finish_reason}): ${JSON.stringify(data.choices?.[0]?.message).slice(0, 400)}`,
+      );
       return { answer: deterministicAnswer, usedFallback: true };
     }
 
@@ -1671,7 +1686,7 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
             { role: "user", content: cleanText },
           ],
           temperature: 0.1,
-          max_tokens: 450,
+          max_tokens: 1200,
         }),
       },
       LLM_TIMEOUT_MS,
@@ -1690,12 +1705,15 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
     }
 
     const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: string; reasoning_content?: string };
+      }>;
     };
-    const content = data.choices?.[0]?.message?.content;
+    const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
       console.warn(
-        "[VOICE_PARSE] sarvam-105b returned empty content, using fallback",
+        `[VOICE_PARSE] sarvam-105b empty content (finish_reason=${data.choices?.[0]?.finish_reason}): ${JSON.stringify(data.choices?.[0]?.message).slice(0, 400)}`,
       );
       return {
         bills: fallbackBills,
