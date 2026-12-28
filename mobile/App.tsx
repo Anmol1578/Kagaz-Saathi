@@ -118,6 +118,7 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     signOut: async () => {},
   });
   const hasSyncedUserRef = useRef(false);
+  const hasLoadedRemoteRef = useRef(false);
   const syncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -160,6 +161,7 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     if (!authState.isLoaded) return;
     if (!authState.isSignedIn) {
       hasSyncedUserRef.current = false;
+      hasLoadedRemoteRef.current = false;
       void (async () => {
         const mode = await AsyncStorage.getItem("kagazsaathi_session_mode");
         if (mode === "account") {
@@ -172,6 +174,10 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     }
     if (hasSyncedUserRef.current) return;
     hasSyncedUserRef.current = true;
+    hasLoadedRemoteRef.current = false;
+
+    // Immediately clear any in-memory Guest bills before fetching account bills
+    setBills([]);
 
     void (async () => {
       setIsSyncingAccount(true);
@@ -182,17 +188,24 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
         await AsyncStorage.setItem("kagazsaathi_session_mode", "account");
         await saveBills(remoteBills);
         setBills(remoteBills);
+        hasLoadedRemoteRef.current = true;
       } catch {
-        // Keep current state if sync endpoint is unreachable
+        // Do not enable remote sync if initial fetch failed (prevents overwriting account)
       } finally {
         setIsSyncingAccount(false);
       }
     })();
   }, [authState]);
 
-  // While signed in, debounce-sync bills changes to PUT /api/bills (~800ms)
+  // While signed in (and only after initial remote load), debounce-sync bills to PUT /api/bills
   useEffect(() => {
-    if (!authState.isSignedIn || !hasSyncedUserRef.current) return;
+    if (
+      !authState.isSignedIn ||
+      !hasLoadedRemoteRef.current ||
+      isSyncingAccount
+    ) {
+      return;
+    }
 
     if (syncDebounceRef.current) {
       clearTimeout(syncDebounceRef.current);
@@ -304,6 +317,7 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
       undoTimerRef.current = null;
     }
     hasSyncedUserRef.current = false;
+    hasLoadedRemoteRef.current = false;
     try {
       await authState.signOut();
     } finally {
