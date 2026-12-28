@@ -4,8 +4,9 @@ import { Platform } from "react-native";
 function getExpoHostIp(): string | null {
   const hostUri =
     Constants.expoConfig?.hostUri ??
-    (Constants as unknown as { manifest2?: { extra?: { expoGo?: { debuggerHost?: string } } } })
-      .manifest2?.extra?.expoGo?.debuggerHost ??
+    (Constants as unknown as {
+      manifest2?: { extra?: { expoGo?: { debuggerHost?: string } } };
+    }).manifest2?.extra?.expoGo?.debuggerHost ??
     null;
   if (!hostUri) return null;
   const host = hostUri.split(":")[0]?.trim();
@@ -13,15 +14,23 @@ function getExpoHostIp(): string | null {
 }
 
 function resolveApiBaseUrl(): string {
-  const envUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/$/, "");
+  const envUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, "");
+
+  if (Platform.OS === "web") {
+    if (envUrl) return envUrl;
+    if (
+      typeof window !== "undefined" &&
+      window.location.hostname === "localhost"
+    ) {
+      return "http://localhost:3000";
+    }
+    return "";
+  }
+
   const isLocalhostUrl =
     !envUrl ||
     envUrl.includes("://localhost") ||
     envUrl.includes("://127.0.0.1");
-
-  if (Platform.OS === "web") {
-    return envUrl || "http://localhost:3000";
-  }
 
   // On native devices (Expo Go), never use localhost (it refers to the phone itself).
   if (!isLocalhostUrl && envUrl) {

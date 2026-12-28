@@ -1465,10 +1465,10 @@ export function HomeScreen({
           <View style={styles.offlineBanner}>
             <View style={styles.offlineTextWrap}>
               <Text style={styles.offlineTitle}>
-                Backend unreachable at {API_BASE_URL}
+                Waking up server — please try again in a few seconds
               </Text>
               <Text style={styles.offlineSub}>
-                Start `/backend` or update EXPO_PUBLIC_API_URL in mobile/.env
+                Our server may be starting up from sleep. Tap Retry in a moment.
               </Text>
             </View>
             <Pressable

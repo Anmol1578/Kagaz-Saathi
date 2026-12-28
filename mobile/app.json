@@ -3,10 +3,17 @@
     "name": "KagazSaathi",
     "slug": "kagazsaathi",
     "scheme": "kagazsaathi",
+    "description": "Voice-first AI bill, receipt, and daily expense assistant powered by Sarvam AI.",
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "backgroundColor": "#FAF8F5",
+    "web": {
+      "name": "KagazSaathi",
+      "shortName": "KagazSaathi",
+      "description": "Voice-first AI bill, receipt, and daily expense assistant powered by Sarvam AI.",
+      "bundler": "metro"
+    },
     "android": {
       "package": "com.kagazsaathi.app",
       "permissions": [

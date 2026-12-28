@@ -37,7 +37,7 @@ import {
 dotenv.config();
 
 const app = express();
-const port = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 function resolveUploadMimeType(mimetype: string, originalname: string): string | null {
   const mime = (mimetype || "").toLowerCase().trim();
@@ -110,16 +110,58 @@ function setCachedAudio(key: string, buffer: Buffer): void {
   audioCache.set(key, buffer);
 }
 
-const allowedOriginsRaw = process.env.ALLOWED_ORIGINS?.trim();
-const allowedOrigins = allowedOriginsRaw
-  ? allowedOriginsRaw.split(",").map((o) => o.trim()).filter(Boolean)
-  : null;
+const explicitOrigins = new Set<string>([
+  "http://localhost:8081",
+  "http://localhost:19006",
+  "http://localhost:3000",
+  "http://127.0.0.1:8081",
+  "http://127.0.0.1:19006",
+  "http://127.0.0.1:3000",
+]);
 
-app.use(
-  cors({
-    origin: allowedOrigins && allowedOrigins.length > 0 ? allowedOrigins : true,
-  }),
-);
+if (process.env.FRONTEND_URL?.trim()) {
+  explicitOrigins.add(process.env.FRONTEND_URL.trim().replace(/\/+$/, ""));
+}
+if (process.env.ALLOWED_ORIGINS?.trim()) {
+  for (const origin of process.env.ALLOWED_ORIGINS.split(",")) {
+    const clean = origin.trim().replace(/\/+$/, "");
+    if (clean) explicitOrigins.add(clean);
+  }
+}
+
+function isOriginAllowed(origin: string | undefined): boolean {
+  // Allow non-browser clients (Expo Go native, curl, Render health checks)
+  if (!origin) return true;
+  const clean = origin.replace(/\/+$/, "");
+  if (explicitOrigins.has(clean)) return true;
+  // Allow Vercel preview and production deployments
+  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(clean)) return true;
+  // Allow local / LAN dev origins
+  if (
+    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (isOriginAllowed(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error(`CORS blocked for origin: ${origin}`));
+    }
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 app.use(express.json({ limit: "2mb" }));
 
 if (
@@ -184,8 +226,9 @@ app.get("/", (_req: Request, res: Response) => {
 });
 
 app.get("/api/health", (_req: Request, res: Response) => {
-  res.json({
+  res.status(200).json({
     status: "ok",
+    timestamp: new Date().toISOString(),
     cachedClips: audioCache.size,
     maxCacheSize: MAX_AUDIO_CACHE_SIZE,
     cacheHits,
@@ -560,8 +603,8 @@ app.put("/api/bills", async (req: Request, res: Response) => {
   }
 });
 
-app.listen(port, "0.0.0.0", () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(
-    `KagazSaathi backend listening on http://0.0.0.0:${port} (LAN & localhost)`,
+    `KagazSaathi backend listening on http://0.0.0.0:${PORT} (LAN & localhost)`,
   );
 });
