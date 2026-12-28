@@ -1187,16 +1187,29 @@ export function HomeScreen({
 
     setVoiceState("loading");
     try {
-      const nextVariant = summaryVariantRef.current;
-      summaryVariantRef.current += 1;
-      const summary = await fetchExpenseSummary(bills, selectedLanguage, {
-        variantIndex: nextVariant,
-        previousSummary: summaryTranscript ?? undefined,
-      });
-      setSummaryTranscript(summary.summaryText);
+      const unpaidBills = bills.filter((b) => !b.paid);
+      let spokenText: string;
+
+      if (bills.length > 0 && unpaidBills.length === 0) {
+        spokenText = `Shabash! Aapke sabhi ${bills.length} bills paid ho chuke hain, abhi koi pending bill baki nahi hai.`;
+      } else {
+        const nextVariant = summaryVariantRef.current;
+        summaryVariantRef.current += 1;
+        const summary = await fetchExpenseSummary(
+          unpaidBills,
+          selectedLanguage,
+          {
+            variantIndex: nextVariant,
+            previousSummary: summaryTranscript ?? undefined,
+          },
+        );
+        spokenText = summary.summaryText;
+      }
+
+      setSummaryTranscript(spokenText);
 
       const url = getSpeakUrl(
-        summary.summaryText,
+        spokenText,
         selectedLanguage,
         activeLangOption.speaker,
         playbackPace,
@@ -1243,7 +1256,7 @@ export function HomeScreen({
     if (summaryTranscript !== null) {
       try {
         const refreshed = await fetchExpenseSummary(
-          updatedBills,
+          updatedBills.filter((b) => !b.paid),
           selectedLanguage,
         );
         setSummaryTranscript(refreshed.summaryText);
@@ -2079,10 +2092,10 @@ export function HomeScreen({
           >
             <View style={styles.previewTop}>
               <View>
-                <Text style={styles.eyebrow}>Total spent</Text>
+                <Text style={styles.eyebrow}>Pending to pay</Text>
                 <View style={styles.metricWithPaidRow}>
                   <Text style={styles.monoMetric}>
-                    ₹{totalAmount.toLocaleString("en-IN")}
+                    ₹{pendingAmount.toLocaleString("en-IN")}
                   </Text>
                   {paidAmount > 0 && (
                     <View style={styles.paidSummaryPill}>
@@ -2124,9 +2137,8 @@ export function HomeScreen({
             </View>
 
             <Text style={styles.metricMeta}>
-              ₹{pendingAmount.toLocaleString("en-IN")} pending · ₹
-              {avoidedFees.toLocaleString("en-IN")} saved in late fees ·{" "}
-              {bills.length} bill(s)
+              ₹{totalAmount.toLocaleString("en-IN")} total · {bills.length}{" "}
+              {bills.length === 1 ? "bill" : "bills"}
             </Text>
 
             {/* Monthly Budget Meter */}
@@ -4368,7 +4380,12 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.body,
   },
 
-  metricMeta: { color: COLORS.muted, fontSize: 13, fontFamily: FONTS.body },
+  metricMeta: {
+    color: COLORS.ink,
+    fontSize: 13.5,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
+  },
   budgetBox: {
     backgroundColor: COLORS.recessed,
     borderColor: COLORS.line,

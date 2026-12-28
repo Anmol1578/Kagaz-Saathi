@@ -830,7 +830,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
   const sortedDesc = [...validBills].sort((a, b) => getAmt(b) - getAmt(a));
   const highest = sortedDesc[0];
   const lowest = sortedDesc[sortedDesc.length - 1];
-  const others = sortedDesc.slice(1, 4);
+  const others = sortedDesc.slice(1);
 
   const dueBills = validBills
     .filter((b) => typeof b.dueDate === "string" && b.dueDate.trim().length > 0)
@@ -844,16 +844,31 @@ export async function buildDynamicExpenseSummaryWithSarvam(
   const soonestSpoken = soonest?.dueDate ? formatSpokenDate(soonest.dueDate) : "";
 
   const shortItem = (b: Bill) => {
-    const label = b.merchant?.trim() || b.item?.trim() || "bill";
-    const itemName = b.item?.trim();
-    const useBoth = itemName && itemName.toLowerCase() !== label.toLowerCase();
-    return `${useBoth ? `${label} (${itemName})` : label} ${getAmt(b).toLocaleString("en-IN")} rupees`;
+    const rawMerchant = b.merchant?.trim() || "";
+    const itemName = b.item?.trim() || "";
+    const isGenericSource =
+      !rawMerchant ||
+      /^(voice entry|manual entry|scheduled reminder)$/i.test(rawMerchant);
+
+    let label: string;
+    if (isGenericSource) {
+      label = itemName || rawMerchant || "expense";
+    } else if (itemName && itemName.toLowerCase() !== rawMerchant.toLowerCase()) {
+      label = `${rawMerchant} (${itemName})`;
+    } else {
+      label = rawMerchant;
+    }
+    return `${label} ${getAmt(b).toLocaleString("en-IN")} rupees`;
   };
 
-  const fullList = sortedDesc
-    .slice(0, 4)
-    .map(shortItem)
-    .join(", ");
+  const joinNaturally = (items: string[]): string => {
+    if (items.length === 0) return "";
+    if (items.length === 1) return items[0];
+    if (items.length === 2) return `${items[0]} aur ${items[1]}`;
+    return `${items.slice(0, -1).join(", ")}, aur ${items[items.length - 1]}`;
+  };
+
+  const fullList = joinNaturally(sortedDesc.map(shortItem));
 
   const dueLine = soonest
     ? soonestFee > 0
@@ -869,9 +884,17 @@ export async function buildDynamicExpenseSummaryWithSarvam(
       ? `Pehle zaroori update — ${soonest.merchant} ka bill ${soonestSpoken} ko due hai${soonestFee > 0 ? `, time par pay karne se ${soonestFee.toLocaleString("en-IN")} rupees bachte hain` : ""}. Kul milakar ${count} ${billWord} mein aapka total ${formattedTotal} rupees hai: ${fullList}.`
       : `Aapke paas abhi ${count} ${billWord} hain jinka total ${formattedTotal} rupees hai. Sabse bada kharcha ${highest.merchant} ka ${getAmt(highest).toLocaleString("en-IN")} rupees hai, aur sabse chhota ${lowest.merchant} ka ${getAmt(lowest).toLocaleString("en-IN")} rupees.`,
     // Style 2: Top spend insight
-    `Chaliye aapke kharche par ek nazar daalte hain. Total ${formattedTotal} rupees mein sabse zyada ${highest.merchant} (${getAmt(highest).toLocaleString("en-IN")} rupees) ka bill hai.${others.length > 0 ? ` Baaqi bills mein ${others.map(shortItem).join(" aur ")} hain.` : ""} ${dueLine}`,
+    `Chaliye aapke kharche par ek nazar daalte hain. Total ${formattedTotal} rupees mein sabse zyada ${highest.merchant} (${getAmt(highest).toLocaleString("en-IN")} rupees) ka bill hai.${others.length > 0 ? ` Baaqi bills mein ${joinNaturally(others.map(shortItem))} hain.` : ""} ${dueLine}`,
     // Style 3: Calm friendly recap
     `Ek chhota recap: ${count} ${billWord} mila kar aapko ${formattedTotal} rupees ka hisaab rakhna hai — ${fullList}. ${soonest ? `${soonest.merchant} ko ${soonestSpoken} se pehle clear kar lena smart rahega.` : "Sabhi bills abhi flexible date ke hain."}`,
+    // Style 4: Morning briefing / crisp anchor
+    `Aaj ka bill briefing: kul ${count} ${billWord} pending hain aur total ${formattedTotal} rupees banta hai. List mein ${fullList} shamil hain. ${dueLine}`,
+    // Style 5: Smart CA / budget advisor
+    `Hisaab bilkul clear hai — ${count} ${billWord} par aapka total ${formattedTotal} rupees hai, jisme ${shortItem(highest)} sabse bada hissa hai.${others.length > 0 ? ` Saath hi ${others.map(shortItem).join(", ")} bhi jude hain.` : ""} ${dueLine}`,
+    // Style 6: Friendly buddy check-in
+    `Dekho, abhi ${formattedTotal} rupees ka pending hisaab hai across ${count} ${billWord}: ${fullList}. ${soonest ? `Bas ${soonest.merchant} ka ${soonestSpoken} wala bill time par bhar dena.` : "Koi urgent due date abhi nahi hai."}`,
+    // Style 7: Quick checklist wrap-up
+    `Aapki bill checklist ready hai! Total ${formattedTotal} rupees (${count} ${billWord}) — ${fullList}. ${soonestFee > 0 ? `Time par payment karke ${soonestFee.toLocaleString("en-IN")} rupees ki late fee bachayein.` : "Sab kuch track par hai."}`,
   ];
 
   const fallbackSummary = templates[Math.abs(variantIndex) % templates.length];
@@ -886,18 +909,27 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     "action-first like a smart money-saving coach",
     "insight-led highlighting the biggest vs smallest bill",
     "calm, crisp bullet-free recap ready to be read aloud",
+    "energetic morning-briefing anchor summarizing pending bills",
+    "calm personal CA / budget advisor breaking down the list",
+    "friendly buddy check-in keeping things light and clear",
+    "reassuring checklist-style wrap-up focused on peace of mind",
   ];
   const styleHint = styleHints[Math.abs(variantIndex) % styleHints.length];
 
   const facts = {
     count,
     totalRupees: formattedTotal,
-    bills: sortedDesc.slice(0, 5).map((b) => ({
-      merchant: b.merchant,
-      item: b.item,
-      amount: getAmt(b),
-      dueDate: b.dueDate ? formatSpokenDate(b.dueDate) : null,
-    })),
+    bills: sortedDesc.map((b) => {
+      const isGeneric = /^(voice entry|manual entry|scheduled reminder)$/i.test(
+        (b.merchant || "").trim(),
+      );
+      return {
+        name: isGeneric ? b.item : b.merchant,
+        item: isGeneric ? null : b.item,
+        amount: getAmt(b),
+        dueDate: b.dueDate ? formatSpokenDate(b.dueDate) : null,
+      };
+    }),
     soonestDue: soonest
       ? {
           merchant: soonest.merchant,
@@ -921,7 +953,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
           messages: [
             {
               role: "system",
-              content: `You are KagazSaathi, a natural Indian voice assistant. Summarize the user's bills in 2-3 short Hinglish/Hindi sentences suited for text-to-speech. Always write the currency word as "rupees" (never "rupaye" or "rupay"). Tone: ${styleHint}. Use exact INR numbers from the JSON. Speak dates naturally (like "5 January", never "2027-01-05"). No markdown, no emojis. IMPORTANT: Use fresh phrasing and DO NOT repeat the previous summary's opening or sentence pattern.`,
+              content: `You are KagazSaathi, a natural Indian voice assistant. Summarize the user's bills in calm, smooth Hinglish/Hindi sentences suited for text-to-speech. Always write the currency word as "rupees" (never "rupaye" or "rupay"). Tone: ${styleHint}. Mention EVERY single record from facts.bills with its exact INR amount—never skip any record. Say each item name directly (e.g., "मोबाइल 10,000 rupees, मिल्क 300 rupees, और चिप्स 200 rupees"), using commas between items and at most ONE "aur" before the last item (never repeat "aur" between every item). NEVER repeat "Voice Entry" before items. Speak dates naturally (like "5 January", never "2027-01-05"). No markdown, no emojis. IMPORTANT: Use fresh phrasing and DO NOT repeat the previous summary's opening or sentence pattern.`,
             },
             {
               role: "user",
@@ -929,7 +961,7 @@ export async function buildDynamicExpenseSummaryWithSarvam(
             },
           ],
           temperature: 0.85,
-          max_tokens: 200,
+          max_tokens: 450,
         }),
       },
       API_TIMEOUT_MS,
