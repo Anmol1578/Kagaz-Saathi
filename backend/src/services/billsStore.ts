@@ -63,7 +63,14 @@ export async function saveUserBills(
   bills: StoredBill[],
 ): Promise<StoredBill[]> {
   const prisma = getPrisma();
-  const cleanBills = Array.isArray(bills) ? bills : [];
+  const rawBills = Array.isArray(bills) ? bills : [];
+  const seenIds = new Set<string>();
+  const cleanBills = rawBills.filter((bill) => {
+    const id = typeof bill?.id === "string" ? bill.id.trim() : "";
+    if (!id || seenIds.has(id)) return false;
+    seenIds.add(id);
+    return true;
+  });
 
   await prisma.$transaction(async (tx) => {
     await tx.userBill.deleteMany({ where: { userId } });

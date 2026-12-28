@@ -10,6 +10,7 @@ import {
 
 const SARVAM_BASE_URL = "https://api.sarvam.ai";
 const OCR_TIMEOUT_MS = 25_000;
+const LLM_TIMEOUT_MS = 20_000;
 const API_TIMEOUT_MS = 12_000;
 
 export const SAMPLE_BILLS: Record<SampleId, Omit<Bill, "id">> = {
@@ -621,10 +622,14 @@ Required JSON schema:
           max_tokens: 700,
         }),
       },
-      API_TIMEOUT_MS,
+      LLM_TIMEOUT_MS,
     );
 
     if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      console.warn(
+        `[ANALYZE] sarvam-105b failed (${response.status}): ${errBody.slice(0, 300)}`,
+      );
       return { bill: fallback, usedFallback: true };
     }
 
@@ -633,12 +638,17 @@ Required JSON schema:
     };
     const content = data.choices?.[0]?.message?.content;
     if (!content) {
+      console.warn("[ANALYZE] sarvam-105b returned empty content, using fallback");
       return { bill: fallback, usedFallback: true };
     }
 
     const bill = parseBillJsonWithZod(content, fallback);
+    console.log("[ANALYZE] Source: sarvam-105b");
     return { bill, usedFallback: false };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[ANALYZE] sarvam-105b error, using fallback: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return { bill: fallback, usedFallback: true };
   }
 }
@@ -895,12 +905,41 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     `Dekho, abhi ${formattedTotal} rupees ka pending hisaab hai across ${count} ${billWord}: ${fullList}. ${soonest ? `Bas ${soonest.merchant} ka ${soonestSpoken} wala bill time par bhar dena.` : "Koi urgent due date abhi nahi hai."}`,
     // Style 7: Quick checklist wrap-up
     `Aapki bill checklist ready hai! Total ${formattedTotal} rupees (${count} ${billWord}) — ${fullList}. ${soonestFee > 0 ? `Time par payment karke ${soonestFee.toLocaleString("en-IN")} rupees ki late fee bachayein.` : "Sab kuch track par hai."}`,
+    // Style 8: Polite personal assistant
+    `Ji, aapke current ${count} ${billWord} ka total ${formattedTotal} rupees hai. Is list mein ${fullList} shamil hain. ${dueLine}`,
+    // Style 9: Calm evening summary
+    `Aaj ka calm summary: kul ${formattedTotal} rupees payable hai across ${count} ${billWord} — ${fullList}. ${soonest ? `${soonest.merchant} par thoda dhyaan dein.` : "Abhi koi urgent deadline nahi hai."}`,
+    // Style 10: Savings-conscious overview
+    `Paise bachane ka smart tareeqa: ${count} ${billWord} ka total ${formattedTotal} rupees track ho raha hai, jisme ${fullList} aate hain. ${dueLine}`,
+    // Style 11: Crisp bullet-free readout
+    `Seedha hisaab: ${formattedTotal} rupees total, ${count} ${billWord} — ${fullList}. ${soonest ? `Sabse pehle ${soonest.merchant} (${soonestSpoken}) due hai.` : "Abhi sabhi bills flexible date par hain."}`,
+    // Style 12: Warm household planner
+    `Ghar ke kharche ka update: abhi ${count} ${billWord} milakar ${formattedTotal} rupees pending hain. Isme ${fullList} shamil hain. ${dueLine}`,
+    // Style 13: Highest-first spotlight
+    `Sabse pehle bade kharche ki baat — ${shortItem(highest)} list mein sabse upar hai. Kul ${count} ${billWord} ka total ${formattedTotal} rupees hai: ${fullList}. ${dueLine}`,
+    // Style 14: Gentle reminder tone
+    `Ek halka sa reminder: aapke ${count} ${billWord} abhi pending hain jinka kul amount ${formattedTotal} rupees hai, yaani ${fullList}. ${soonest ? `${soonest.merchant} ko ${soonestSpoken} tak clear kar lein.` : "Koi jaldi wali due date abhi nahi hai."}`,
+    // Style 15: Quick financial pulse
+    `Aapka financial pulse: ${count} ${billWord}, kul ${formattedTotal} rupees. Details mein ${fullList} shamil hain. ${dueLine}`,
+    // Style 16: Organized ledger voice
+    `Aapke ledger ke hisaab se ${formattedTotal} rupees pending hain. In ${count} ${billWord} mein ${fullList} darj hain. ${soonest ? `Next due ${soonest.merchant} ka ${soonestSpoken} ko hai.` : "Abhi koi due date miss hone ka risk nahi hai."}`,
+    // Style 17: Light conversational note
+    `Chaliye ek baar phir dekh lete hain — ${count} ${billWord} ka total ${formattedTotal} rupees hai, jisme ${fullList} hain. ${dueLine}`,
+    // Style 18: Clarity-first breakdown
+    `Poora breakdown bilkul saaf hai: ${fullList}. Sab milakar ${count} ${billWord} ka total ${formattedTotal} rupees banta hai. ${dueLine}`,
+    // Style 19: Smart tracker update
+    `KagazSaathi update: abhi ${count} ${billWord} pending hain aur total ${formattedTotal} rupees hai — ${fullList}. ${soonestFee > 0 ? `Time par pay karke ${soonestFee.toLocaleString("en-IN")} rupees ki penalty se bachein.` : "Sab kuch control mein hai."}`,
+    // Style 20: Relaxed daily wrap
+    `Aaj ka hisaab aasan shabdon mein: ${formattedTotal} rupees ke ${count} ${billWord} hain — ${fullList}. ${soonest ? `${soonest.merchant} ki date ${soonestSpoken} yaad rakhein.` : "Filhaal koi immediate due date nahi hai."}`,
+    // Style 21: Steady financial companion
+    `Aapke saath poora hisaab hai: ${count} ${billWord} par ${formattedTotal} rupees pending hain, jisme ${fullList} aate hain. ${dueLine}`,
   ];
 
   const fallbackSummary = templates[Math.abs(variantIndex) % templates.length];
 
   const apiKey = process.env.SARVAM_API_KEY?.trim();
   if (!apiKey) {
+    console.warn("[SUMMARY] SARVAM_API_KEY missing, using fallback template");
     return { totalAmount, count, summaryText: fallbackSummary };
   }
 
@@ -913,6 +952,20 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     "calm personal CA / budget advisor breaking down the list",
     "friendly buddy check-in keeping things light and clear",
     "reassuring checklist-style wrap-up focused on peace of mind",
+    "polite personal assistant giving a gentle status update",
+    "calm evening summary with a relaxed, soothing pace",
+    "savings-conscious overview focused on avoiding late fees",
+    "crisp, direct readout with zero filler words",
+    "warm household planner organizing monthly expenses",
+    "highest-expense-first spotlight before listing remaining items",
+    "gentle, reassuring reminder tone",
+    "quick financial pulse check-in",
+    "organized ledger narrator reading numbers clearly",
+    "light, friendly conversational recap",
+    "clarity-first breakdown starting with the items and ending with the total",
+    "smart tracker update highlighting control and readiness",
+    "relaxed daily wrap-up in everyday spoken Hinglish",
+    "steady, trustworthy financial companion",
   ];
   const styleHint = styleHints[Math.abs(variantIndex) % styleHints.length];
 
@@ -964,10 +1017,14 @@ export async function buildDynamicExpenseSummaryWithSarvam(
           max_tokens: 450,
         }),
       },
-      API_TIMEOUT_MS,
+      LLM_TIMEOUT_MS,
     );
 
     if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      console.warn(
+        `[SUMMARY] sarvam-105b failed (${response.status}): ${errBody.slice(0, 300)}`,
+      );
       return { totalAmount, count, summaryText: fallbackSummary };
     }
 
@@ -976,11 +1033,16 @@ export async function buildDynamicExpenseSummaryWithSarvam(
     };
     const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
+      console.warn("[SUMMARY] sarvam-105b returned empty content, using fallback");
       return { totalAmount, count, summaryText: fallbackSummary };
     }
 
+    console.log("[SUMMARY] Source: sarvam-105b");
     return { totalAmount, count, summaryText: content };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[SUMMARY] sarvam-105b error, using fallback: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return { totalAmount, count, summaryText: fallbackSummary };
   }
 }
@@ -1320,10 +1382,14 @@ export async function askAboutBillsWithSarvam105B(
           max_tokens: 180,
         }),
       },
-      API_TIMEOUT_MS,
+      LLM_TIMEOUT_MS,
     );
 
     if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      console.warn(
+        `[ASK] sarvam-105b failed (${response.status}): ${errBody.slice(0, 300)}`,
+      );
       return { answer: deterministicAnswer, usedFallback: true };
     }
 
@@ -1332,11 +1398,16 @@ export async function askAboutBillsWithSarvam105B(
     };
     const content = data.choices?.[0]?.message?.content?.trim();
     if (!content) {
+      console.warn("[ASK] sarvam-105b returned empty content, using fallback");
       return { answer: deterministicAnswer, usedFallback: true };
     }
 
+    console.log("[ASK] Source: sarvam-105b");
     return { answer: content, usedFallback: false };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[ASK] sarvam-105b error, using fallback: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return { answer: deterministicAnswer, usedFallback: true };
   }
 }
@@ -1603,10 +1674,14 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
           max_tokens: 450,
         }),
       },
-      API_TIMEOUT_MS,
+      LLM_TIMEOUT_MS,
     );
 
     if (!response.ok) {
+      const errBody = await response.text().catch(() => "");
+      console.warn(
+        `[VOICE_PARSE] sarvam-105b failed (${response.status}): ${errBody.slice(0, 300)}`,
+      );
       return {
         bills: fallbackBills,
         spokenConfirmation: makeConfirmation(fallbackBills),
@@ -1619,6 +1694,9 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
     };
     const content = data.choices?.[0]?.message?.content;
     if (!content) {
+      console.warn(
+        "[VOICE_PARSE] sarvam-105b returned empty content, using fallback",
+      );
       return {
         bills: fallbackBills,
         spokenConfirmation: makeConfirmation(fallbackBills),
@@ -1664,6 +1742,9 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
       .filter((b): b is Bill => b !== null);
 
     if (parsedBills.length === 0) {
+      console.warn(
+        "[VOICE_PARSE] sarvam-105b parsed 0 valid items, using fallback",
+      );
       return {
         bills: fallbackBills,
         spokenConfirmation: makeConfirmation(fallbackBills),
@@ -1671,12 +1752,16 @@ Split multiple items cleanly. NEVER include currency words (rs, rupay, rupaye, r
       };
     }
 
+    console.log("[VOICE_PARSE] Source: sarvam-105b");
     return {
       bills: parsedBills,
       spokenConfirmation: makeConfirmation(parsedBills),
       usedFallback: false,
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[VOICE_PARSE] sarvam-105b error, using fallback: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return {
       bills: fallbackBills,
       spokenConfirmation: makeConfirmation(fallbackBills),

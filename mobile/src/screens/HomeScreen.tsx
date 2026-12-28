@@ -1191,7 +1191,34 @@ export function HomeScreen({
       let spokenText: string;
 
       if (bills.length > 0 && unpaidBills.length === 0) {
-        spokenText = `Shabash! Aapke sabhi ${bills.length} bills paid ho chuke hain, abhi koi pending bill baki nahi hai.`;
+        const idx = summaryVariantRef.current;
+        summaryVariantRef.current += 1;
+        const paidTotalText = paidAmount.toLocaleString("en-IN");
+        const allPaidLines = [
+          `Shabash! Aapke sabhi ${bills.length} bills paid ho chuke hain, abhi koi pending bill baki nahi hai.`,
+          `Bilkul clear! Sabhi ${bills.length} bills time par settle ho gaye hain — ab zero rupees pending hai.`,
+          `Bahut badhiya! Aapne ${paidTotalText} rupees ke sabhi ${bills.length} bills clear kar diye hain.`,
+          `Tension free! Is waqt ek bhi unpaid bill nahi hai, sabhi ${bills.length} bills paid hain.`,
+          `Great job! Aapka pending balance zero rupees hai aur saare ${bills.length} bills complete ho chuke hain.`,
+          `Wah! Saara hisaab clear hai — ${bills.length} bills mein se ab koi bhi payment baki nahi hai.`,
+          `Sukoon ki baat hai, aapke sabhi ${bills.length} bills paid hain aur late fee ka koi khatra nahi.`,
+          `Sab kuch sorted hai! ${paidTotalText} rupees ke sabhi bills chuka diye gaye hain.`,
+          `Aaj ka update: zero pending bills! Aapke saare ${bills.length} bills already paid hain.`,
+          `Smart money move! Sabhi ${bills.length} bills time se pehle clear hain, ab aaram karein.`,
+          `Clean slate! Abhi aapke khate mein koi bhi pending bill nahi dikh raha.`,
+          `Perfect! ${bills.length} bills ka poora ${paidTotalText} rupees payment done hai, zero baki hai.`,
+          `Kamaal hai! Saare bills paid list mein aa gaye hain, abhi koi due payment nahi hai.`,
+          `Aapka ledger bilkul halka hai — sabhi ${bills.length} bills clear hain aur pending zero rupees hai.`,
+          `Good news! Koi pending due nahi bacha, aapne sabhi ${bills.length} bills settle kar liye hain.`,
+          `Shandaar! Time par payment ke saath aapne apna poora ${bills.length} bills ka target clear kar liya.`,
+          `Abhi koi tension nahi — ${paidTotalText} rupees ke sabhi bills paid hain aur due list khali hai.`,
+          `Sabhi ${bills.length} bills par green tick lag chuka hai, abhi zero rupees payable hai.`,
+          `Badhai ho! Aapne bina kisi pending due ke apna saara bill hisaab clear kar liya hai.`,
+          `Zero pending! Saare ${bills.length} bills paid ho gaye hain, naya bill aane par yahan add karein.`,
+          `Ekdam tidy hisaab! ${bills.length} bills complete hain aur abhi kuch bhi pay karna baki nahi hai.`,
+          `Relax karein — aapke sabhi ${bills.length} bills clear ho chuke hain, pending amount zero rupees hai.`,
+        ];
+        spokenText = allPaidLines[idx % allPaidLines.length];
       } else {
         const nextVariant = summaryVariantRef.current;
         summaryVariantRef.current += 1;
