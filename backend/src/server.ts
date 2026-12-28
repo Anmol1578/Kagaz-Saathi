@@ -37,7 +37,15 @@ import {
 dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
 const PORT = Number(process.env.PORT) || 3000;
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 
 function resolveUploadMimeType(mimetype: string, originalname: string): string | null {
   const mime = (mimetype || "").toLowerCase().trim();
@@ -81,7 +89,54 @@ const upload = multer({
 const audioUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const mime = (file.mimetype || "").toLowerCase();
+    if (
+      !mime ||
+      mime.startsWith("audio/") ||
+      mime === "video/webm" ||
+      mime === "application/octet-stream"
+    ) {
+      cb(null, true);
+    } else {
+      cb(new Error("Unsupported audio format."));
+    }
+  },
 });
+
+// Lightweight per-IP rate limiter for public AI/TTS routes (120 req/min)
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 120;
+
+function apiRateLimiter(req: Request, res: Response, next: NextFunction) {
+  if (req.path === "/api/health" || req.method === "OPTIONS") {
+    next();
+    return;
+  }
+  const ip =
+    (typeof req.headers["x-forwarded-for"] === "string"
+      ? req.headers["x-forwarded-for"].split(",")[0]?.trim()
+      : undefined) ||
+    req.ip ||
+    "unknown";
+  const now = Date.now();
+  const entry = rateBuckets.get(ip);
+  if (!entry || now > entry.resetAt) {
+    if (rateBuckets.size > 5000) rateBuckets.clear();
+    rateBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    next();
+    return;
+  }
+  entry.count += 1;
+  if (entry.count > RATE_MAX_REQUESTS) {
+    res.status(429).json({
+      error: "Too many requests. Please wait a moment and try again.",
+    });
+    return;
+  }
+  next();
+}
 
 // Bounded LRU audio cache keyed by `${lang}:${speaker}:${pace}:${text}`
 const MAX_AUDIO_CACHE_SIZE = 75;
@@ -163,6 +218,7 @@ const corsOptions: cors.CorsOptions = {
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 app.use(express.json({ limit: "2mb" }));
+app.use("/api", apiRateLimiter);
 
 if (
   process.env.CLERK_SECRET_KEY?.trim() &&
@@ -380,13 +436,15 @@ app.post("/api/expense-summary", async (req: Request, res: Response) => {
 app.post("/api/ask", async (req: Request, res: Response) => {
   try {
     const question =
-      typeof req.body?.question === "string" ? req.body.question.trim() : "";
+      typeof req.body?.question === "string"
+        ? req.body.question.trim().slice(0, 1000)
+        : "";
     if (!question) {
       res.status(400).json({ error: "Please enter a question about your bills." });
       return;
     }
     const bills = Array.isArray(req.body?.bills)
-      ? (req.body.bills as Bill[])
+      ? (req.body.bills as Bill[]).slice(0, 200)
       : [];
     const targetLanguage = normalizeLanguage(req.body?.targetLanguage);
 
@@ -413,7 +471,7 @@ app.post("/api/voice-expense", async (req: Request, res: Response) => {
   try {
     const transcript =
       typeof req.body?.transcript === "string"
-        ? req.body.transcript.trim()
+        ? req.body.transcript.trim().slice(0, 1000)
         : "";
     if (!transcript) {
       res.status(400).json({
@@ -449,7 +507,24 @@ app.post("/api/voice-expense", async (req: Request, res: Response) => {
 
 app.post(
   "/api/transcribe",
-  audioUpload.single("file"),
+  (req: Request, res: Response, next: NextFunction) => {
+    audioUpload.single("file")(req, res, (err: unknown) => {
+      if (err instanceof multer.MulterError) {
+        res.status(400).json({
+          error:
+            err.code === "LIMIT_FILE_SIZE"
+              ? "Audio clip is too large (max 10 MB)."
+              : err.message,
+        });
+        return;
+      }
+      if (err instanceof Error) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      next();
+    });
+  },
   async (req: Request, res: Response) => {
     try {
       if (!req.file) {
@@ -478,12 +553,13 @@ app.get("/api/speak", async (req: Request, res: Response) => {
   const textParam = req.query.text;
   const text =
     typeof textParam === "string" && textParam.trim()
-      ? textParam.trim()
+      ? textParam.trim().slice(0, 1500)
       : "Namaste! Abhi koi bill add nahi hua hai.";
   const lang = normalizeLanguage(req.query.lang);
   const speakerParam = req.query.speaker;
   const speaker =
-    typeof speakerParam === "string" && speakerParam.trim()
+    typeof speakerParam === "string" &&
+    /^[a-z0-9_]{2,40}$/i.test(speakerParam.trim())
       ? speakerParam.trim()
       : "aparna_hi_customer";
   const paceParam = Number(req.query.pace);
@@ -511,8 +587,9 @@ app.get("/api/speak", async (req: Request, res: Response) => {
       pace,
     );
     if (!sarvamResponse.ok || !sarvamResponse.body) {
-      const errText = await sarvamResponse.text();
-      res.status(sarvamResponse.status || 502).send(errText);
+      const errText = await sarvamResponse.text().catch(() => "");
+      console.error("Sarvam TTS error:", sarvamResponse.status, errText);
+      res.status(502).json({ error: "Speech synthesis failed." });
       return;
     }
 
@@ -567,7 +644,7 @@ const SyncBillSchema = z
   .passthrough();
 
 const SyncBillsBodySchema = z.object({
-  bills: z.array(SyncBillSchema),
+  bills: z.array(SyncBillSchema).max(500),
 });
 
 app.get("/api/bills", async (req: Request, res: Response) => {
@@ -577,9 +654,8 @@ app.get("/api/bills", async (req: Request, res: Response) => {
     const bills = await getUserBills(userId);
     res.json({ bills });
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Failed to load synced bills";
-    res.status(500).json({ error: message });
+    console.error("GET /api/bills failed:", error);
+    res.status(500).json({ error: "Failed to load synced bills." });
   }
 });
 
@@ -597,9 +673,8 @@ app.put("/api/bills", async (req: Request, res: Response) => {
     const saved = await saveUserBills(userId, parsed.data.bills as Bill[]);
     res.json({ bills: saved });
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Failed to sync bills";
-    res.status(500).json({ error: message });
+    console.error("PUT /api/bills failed:", error);
+    res.status(500).json({ error: "Failed to sync bills." });
   }
 });
 
