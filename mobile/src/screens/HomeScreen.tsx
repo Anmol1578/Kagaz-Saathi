@@ -10,6 +10,7 @@ import * as ImagePicker from "expo-image-picker";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   Platform,
   Pressable,
   ScrollView,
@@ -1304,9 +1305,15 @@ export function HomeScreen({
                 <Ionicons name="arrow-back" size={20} color={COLORS.accent} />
               </Pressable>
             )}
-            <Text style={[styles.wordmark, !isDesktop && styles.wordmarkMobile]}>
-              KagazSaathi
-            </Text>
+            <Image
+              source={require("../../assets/kagazsaathi-logo.png")}
+              style={[
+                styles.brandLogo,
+                !isDesktop && styles.brandLogoMobile,
+              ]}
+              resizeMode="contain"
+              accessibilityLabel="KagazSaathi — आपका AI कागज़ साथी"
+            />
             {isDesktop && (
               <View style={styles.badgePill}>
                 <Text style={styles.badgeText}>Sarvam AI</Text>
@@ -3773,6 +3780,14 @@ const styles = StyleSheet.create({
   },
   wordmarkMobile: {
     fontSize: 17.5,
+  },
+  brandLogo: {
+    width: 205,
+    height: 56,
+  },
+  brandLogoMobile: {
+    width: 158,
+    height: 46,
   },
   badgePill: {
     backgroundColor: COLORS.accentSoft,

@@ -1,6 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import React, { useState } from "react";
 import {
+  Image,
   LayoutAnimation,
   Platform,
   Pressable,
@@ -66,6 +67,14 @@ export function FaqSection() {
         <Text style={[styles.title, isWide && styles.titleWide]}>
           Frequently Asked Questions
         </Text>
+        {isWide && (
+          <Image
+            source={require("../../assets/kagazsaathi-faq-logo.png")}
+            style={styles.faqLogoWide}
+            resizeMode="contain"
+            accessibilityLabel="KagazSaathi — Scan, Speak, Save"
+          />
+        )}
       </View>
 
       <View style={[styles.rightCol, isWide && styles.rightColWide]}>
@@ -97,6 +106,14 @@ export function FaqSection() {
             </View>
           );
         })}
+        {!isWide && (
+          <Image
+            source={require("../../assets/kagazsaathi-faq-logo.png")}
+            style={styles.faqLogoMobile}
+            resizeMode="contain"
+            accessibilityLabel="KagazSaathi — Scan, Speak, Save"
+          />
+        )}
       </View>
     </View>
   );
@@ -133,6 +150,17 @@ const styles = StyleSheet.create({
     fontSize: 48,
     lineHeight: 54,
     letterSpacing: -1.2,
+  },
+  faqLogoWide: {
+    width: 220,
+    height: 150,
+    marginTop: 28,
+  },
+  faqLogoMobile: {
+    width: 170,
+    height: 116,
+    marginTop: 18,
+    alignSelf: "center",
   },
   rightCol: {
     width: "100%",

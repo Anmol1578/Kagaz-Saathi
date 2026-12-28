@@ -6,6 +6,7 @@ import * as WebBrowser from "expo-web-browser";
 import React, { useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   Platform,
   Pressable,
   ScrollView,
@@ -355,10 +356,17 @@ export function OnboardingAuthScreen({
       <View style={styles.topHeader}>
         <View style={styles.topInner}>
           <View style={styles.brandRow}>
-            <Text style={styles.wordmark}>KagazSaathi</Text>
-            <View style={styles.badgePill}>
-              <Text style={styles.badgeText}>Sarvam AI</Text>
-            </View>
+            <Image
+              source={require("../../assets/kagazsaathi-logo.png")}
+              style={[styles.brandLogo, isWide && styles.brandLogoWide]}
+              resizeMode="contain"
+              accessibilityLabel="KagazSaathi — आपका AI कागज़ साथी"
+            />
+            {isWide && (
+              <View style={styles.badgePill}>
+                <Text style={styles.badgeText}>Sarvam AI</Text>
+              </View>
+            )}
           </View>
 
           <Pressable
@@ -505,6 +513,14 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     fontFamily: FONTS.display,
     letterSpacing: -0.5,
+  },
+  brandLogo: {
+    width: 158,
+    height: 46,
+  },
+  brandLogoWide: {
+    width: 205,
+    height: 56,
   },
   badgePill: {
     backgroundColor: COLORS.surface,

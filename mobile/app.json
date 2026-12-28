@@ -6,12 +6,14 @@
     "description": "Voice-first AI bill, receipt, and daily expense assistant powered by Sarvam AI.",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "backgroundColor": "#FAF8F5",
     "web": {
       "name": "KagazSaathi",
       "shortName": "KagazSaathi",
       "description": "Voice-first AI bill, receipt, and daily expense assistant powered by Sarvam AI.",
+      "favicon": "./assets/favicon.png",
       "bundler": "metro"
     },
     "android": {
