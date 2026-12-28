@@ -83,8 +83,31 @@ function ClerkAuthConnector({
 }
 
 function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
-  const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFERENCES);
-  const [bills, setBills] = useState<Bill[]>([]);
+  const [prefs, setPrefs] = useState<UserPreferences>(() => {
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      try {
+        const raw = window.localStorage.getItem("@kagazsaathi/user_prefs_v1");
+        if (raw) return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) };
+      } catch {
+        // Fallback to default
+      }
+    }
+    return DEFAULT_PREFERENCES;
+  });
+  const [bills, setBills] = useState<Bill[]>(() => {
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      try {
+        const raw = window.localStorage.getItem("@kagazsaathi/expense_bills_v2");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed as Bill[];
+        }
+      } catch {
+        // Fallback to empty
+      }
+    }
+    return [];
+  });
   const [selectedBill, setSelectedBill] = useState<Bill | null>(null);
   const [startInEditMode, setStartInEditMode] = useState(false);
 
@@ -176,12 +199,15 @@ function AppContent({ clerkEnabled }: { clerkEnabled: boolean }) {
     hasSyncedUserRef.current = true;
     hasLoadedRemoteRef.current = false;
 
-    // Immediately clear any in-memory Guest bills before fetching account bills
-    setBills([]);
-
     void (async () => {
       setIsSyncingAccount(true);
       try {
+        const previousMode = await AsyncStorage.getItem(
+          "kagazsaathi_session_mode",
+        );
+        if (previousMode !== "account") {
+          setBills([]);
+        }
         const token = await authState.getToken();
         if (!token) return;
         const remoteBills = await fetchRemoteBills(token);

@@ -307,39 +307,48 @@ export function HomeScreen({
     LANGUAGE_OPTIONS.find((item) => item.code === selectedLanguage) ??
     LANGUAGE_OPTIONS[0];
 
-  const { totalAmount, pendingAmount, avoidedFees, hasPaid, upcomingCount } =
-    useMemo(() => {
-      let total = 0;
-      let pending = 0;
-      let saved = 0;
-      let paidExists = false;
-      let upcoming = 0;
+  const {
+    totalAmount,
+    paidAmount,
+    pendingAmount,
+    avoidedFees,
+    hasPaid,
+    upcomingCount,
+  } = useMemo(() => {
+    let total = 0;
+    let paid = 0;
+    let pending = 0;
+    let saved = 0;
+    let paidExists = false;
+    let upcoming = 0;
 
-      for (const bill of bills) {
-        const amt = Number.isFinite(Number(bill.amount))
-          ? Number(bill.amount)
-          : 0;
-        total += amt;
-        if (bill.paid) {
-          paidExists = true;
+    for (const bill of bills) {
+      const amt = Number.isFinite(Number(bill.amount))
+        ? Number(bill.amount)
+        : 0;
+      total += amt;
+      if (bill.paid) {
+        paidExists = true;
+        paid += amt;
+        saved += estimateAvoidedFee(bill);
+      } else {
+        pending += amt;
+        if (bill.dueDate) upcoming += 1;
+        if (bill.notificationId) {
           saved += estimateAvoidedFee(bill);
-        } else {
-          pending += amt;
-          if (bill.dueDate) upcoming += 1;
-          if (bill.notificationId) {
-            saved += estimateAvoidedFee(bill);
-          }
         }
       }
+    }
 
-      return {
-        totalAmount: total,
-        pendingAmount: pending,
-        avoidedFees: saved,
-        hasPaid: paidExists,
-        upcomingCount: upcoming,
-      };
-    }, [bills]);
+    return {
+      totalAmount: total,
+      paidAmount: paid,
+      pendingAmount: pending,
+      avoidedFees: saved,
+      hasPaid: paidExists,
+      upcomingCount: upcoming,
+    };
+  }, [bills]);
 
   const budgetUsedPct =
     monthlyBudget > 0
@@ -2071,9 +2080,23 @@ export function HomeScreen({
             <View style={styles.previewTop}>
               <View>
                 <Text style={styles.eyebrow}>Total spent</Text>
-                <Text style={styles.monoMetric}>
-                  ₹{totalAmount.toLocaleString("en-IN")}
-                </Text>
+                <View style={styles.metricWithPaidRow}>
+                  <Text style={styles.monoMetric}>
+                    ₹{totalAmount.toLocaleString("en-IN")}
+                  </Text>
+                  {paidAmount > 0 && (
+                    <View style={styles.paidSummaryPill}>
+                      <Ionicons
+                        name="checkmark-circle"
+                        size={12}
+                        color={COLORS.sage}
+                      />
+                      <Text style={styles.paidSummaryPillText}>
+                        ₹{paidAmount.toLocaleString("en-IN")} paid
+                      </Text>
+                    </View>
+                  )}
+                </View>
               </View>
 
               <Pressable
@@ -4312,6 +4335,27 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     fontFamily: FONTS.mono,
     letterSpacing: 0,
+  },
+  metricWithPaidRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  paidSummaryPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: COLORS.sageBg,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  paidSummaryPillText: {
+    color: COLORS.sage,
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: FONTS.body,
   },
   inspectJsonLink: {
     paddingVertical: 4,
