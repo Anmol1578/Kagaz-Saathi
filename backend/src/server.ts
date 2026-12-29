@@ -8,6 +8,7 @@ import express, {
 } from "express";
 import multer from "multer";
 import { z } from "zod";
+import { startKeepAlive } from "./lib/keepAlive.js";
 import {
   getUserBills,
   saveUserBills,
@@ -219,6 +220,10 @@ app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 app.use(express.json({ limit: "2mb" }));
 app.use("/api", apiRateLimiter);
+
+app.get("/health", (_req: Request, res: Response) => {
+  res.status(200).json({ status: "ok" });
+});
 
 if (
   process.env.CLERK_SECRET_KEY?.trim() &&
@@ -682,4 +687,7 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(
     `KagazSaathi backend listening on http://0.0.0.0:${PORT} (LAN & localhost)`,
   );
+  if (process.env.NODE_ENV === "production") {
+    startKeepAlive(process.env.RENDER_EXTERNAL_URL || process.env.BACKEND_URL);
+  }
 });
