@@ -264,6 +264,7 @@ export function HomeScreen({
   const [transcribingAsk, setTranscribingAsk] = useState(false);
   const askRecognitionRef = useRef<{ stop: () => void } | null>(null);
   const askSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const askFinalTranscriptRef = useRef<string>("");
   const [loadingSampleMonth, setLoadingSampleMonth] = useState(false);
   const [sampleLoadedMsg, setSampleLoadedMsg] = useState<string | null>(null);
 
@@ -277,6 +278,7 @@ export function HomeScreen({
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestWebTranscriptRef = useRef<string>("");
+  const voiceFinalTranscriptRef = useRef<string>("");
   const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -799,7 +801,8 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onstart: (() => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -809,7 +812,8 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onstart: (() => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -835,7 +839,7 @@ export function HomeScreen({
 
     try {
       const recognition = new SpeechCtor();
-      recognition.lang = selectedLanguage;
+      recognition.lang = selectedLanguage || "en-IN";
       recognition.continuous = false;
       recognition.interimResults = true;
       let latestTranscript = "";
@@ -850,26 +854,38 @@ export function HomeScreen({
         }, ms);
       };
 
+      recognition.onstart = () => {
+        askFinalTranscriptRef.current = "";
+      };
+
       recognition.onresult = (event) => {
-        const finals: string[] = [];
-        const interims: string[] = [];
-        for (let i = 0; i < event.results.length; i += 1) {
+        let interim = "";
+        const startIdx = typeof event.resultIndex === "number" ? event.resultIndex : 0;
+        for (let i = startIdx; i < event.results.length; i += 1) {
           const res = event.results[i];
           const piece = res[0]?.transcript?.trim();
           if (!piece) continue;
           if (res.isFinal) {
-            finals.push(piece);
+            const cur = askFinalTranscriptRef.current;
+            if (!cur.toLowerCase().endsWith(piece.toLowerCase())) {
+              askFinalTranscriptRef.current = cur ? `${cur} ${piece}` : piece;
+            }
           } else {
-            interims.push(piece);
+            interim = interim ? `${interim} ${piece}` : piece;
           }
         }
-        latestTranscript = [...finals, ...interims].join(" ").trim();
-        setAskQuery(latestTranscript);
-        scheduleAutoSubmit(2400);
+        const combined = [askFinalTranscriptRef.current, interim]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        latestTranscript = combined;
+        setAskQuery(combined);
+        scheduleAutoSubmit(2000);
       };
       recognition.onerror = (event) => {
         if (event.error === "aborted") return;
         logBrowserMicPermissionState("ASK", event.error);
+        askFinalTranscriptRef.current = "";
         void stopAskVoice(false);
         setVoiceError(formatWebMicError(event.error));
       };
@@ -878,6 +894,7 @@ export function HomeScreen({
           clearTimeout(askSilenceTimerRef.current);
           askSilenceTimerRef.current = null;
         }
+        askFinalTranscriptRef.current = "";
         setIsListeningAsk(false);
         askRecognitionRef.current = null;
       };
@@ -1003,7 +1020,8 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onstart: (() => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -1014,7 +1032,8 @@ export function HomeScreen({
         lang: string;
         continuous: boolean;
         interimResults: boolean;
-        onresult: ((ev: { results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
+        onstart: (() => void) | null;
+        onresult: ((ev: { resultIndex?: number; results: ArrayLike<{ isFinal?: boolean; 0: { transcript: string } }> }) => void) | null;
         onerror: ((ev: { error: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -1054,7 +1073,7 @@ export function HomeScreen({
 
     try {
       const recognition = new SpeechCtor();
-      recognition.lang = selectedLanguage;
+      recognition.lang = selectedLanguage || "en-IN";
       recognition.continuous = false;
       recognition.interimResults = true;
 
@@ -1065,20 +1084,30 @@ export function HomeScreen({
         }, ms);
       };
 
+      recognition.onstart = () => {
+        voiceFinalTranscriptRef.current = "";
+      };
+
       recognition.onresult = (event) => {
-        const finals: string[] = [];
-        const interims: string[] = [];
-        for (let i = 0; i < event.results.length; i += 1) {
+        let interim = "";
+        const startIdx = typeof event.resultIndex === "number" ? event.resultIndex : 0;
+        for (let i = startIdx; i < event.results.length; i += 1) {
           const res = event.results[i];
           const piece = res[0]?.transcript?.trim();
           if (!piece) continue;
           if (res.isFinal) {
-            finals.push(piece);
+            const cur = voiceFinalTranscriptRef.current;
+            if (!cur.toLowerCase().endsWith(piece.toLowerCase())) {
+              voiceFinalTranscriptRef.current = cur ? `${cur} ${piece}` : piece;
+            }
           } else {
-            interims.push(piece);
+            interim = interim ? `${interim} ${piece}` : piece;
           }
         }
-        const combined = [...finals, ...interims].join(" ").trim();
+        const combined = [voiceFinalTranscriptRef.current, interim]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
         if (combined) {
           latestWebTranscriptRef.current = combined;
           setVoiceTranscript(combined);
@@ -1093,6 +1122,7 @@ export function HomeScreen({
           clearTimeout(silenceTimerRef.current);
           silenceTimerRef.current = null;
         }
+        voiceFinalTranscriptRef.current = "";
         latestWebTranscriptRef.current = "";
         recognitionRef.current = null;
         isListeningVoiceRef.current = false;
@@ -1104,6 +1134,7 @@ export function HomeScreen({
           clearTimeout(silenceTimerRef.current);
           silenceTimerRef.current = null;
         }
+        voiceFinalTranscriptRef.current = "";
         isListeningVoiceRef.current = false;
         setIsListeningVoice(false);
         recognitionRef.current = null;
