@@ -3164,67 +3164,127 @@ export function HomeScreen({
       )}
 
       {/* Detached Bottom Floating Navigation Dock (mobile only) */}
-      {!isDesktop && (
-        <View style={styles.dockContainer} pointerEvents="box-none">
-          <View style={styles.floatingDock}>
-            {(
-              [
-              {
-                key: "overview",
-                label: "Home",
-                icon: "home-outline",
-              },
-              {
-                key: "ledger",
-                label: `Ledger (${bills.length})`,
-                icon: "receipt-outline",
-              },
-              {
-                key: "reminders",
-                label: `Alerts (${upcomingCount})`,
-                icon: "calendar-outline",
-              },
-              {
-                key: "pipeline",
-                label: "AI",
-                icon: "git-network-outline",
-              },
-              {
-                key: "faq",
-                label: "FAQ",
-                icon: "help-circle-outline",
-              },
-              ] as const
-            ).map((tab) => {
-              const active = activeTab === tab.key;
-              return (
-                <Pressable
-                  key={tab.key}
-                  onPress={() => scrollToSection(tab.key)}
-                  hitSlop={4}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  style={[styles.dockItem, active && styles.dockItemActive]}
-                >
-                  <Ionicons
-                    name={tab.icon}
-                    size={16}
-                    color={active ? COLORS.accentInk : COLORS.muted}
-                  />
-                  <Text
-                    style={[
-                      styles.dockText,
-                      active && styles.dockTextActive,
-                    ]}
+      {!isDesktop && (() => {
+        const isMobileWeb = Platform.OS === "web";
+        const dockTabs = [
+          {
+            key: "overview" as const,
+            label: "Home",
+            icon: "home-outline" as const,
+            badge: 0,
+          },
+          {
+            key: "ledger" as const,
+            label: isMobileWeb ? "Ledger" : `Ledger (${bills.length})`,
+            icon: "receipt-outline" as const,
+            badge: isMobileWeb ? bills.length : 0,
+          },
+          {
+            key: "reminders" as const,
+            label: isMobileWeb ? "Alerts" : `Alerts (${upcomingCount})`,
+            icon: "calendar-outline" as const,
+            badge: isMobileWeb ? upcomingCount : 0,
+          },
+          {
+            key: "pipeline" as const,
+            label: "AI",
+            icon: "git-network-outline" as const,
+            badge: 0,
+          },
+          {
+            key: "faq" as const,
+            label: "FAQ",
+            icon: "help-circle-outline" as const,
+            badge: 0,
+          },
+        ];
+        return (
+          <View
+            style={[
+              styles.dockContainer,
+              isMobileWeb && styles.dockContainerWebMobile,
+            ]}
+            pointerEvents="box-none"
+          >
+            <View
+              style={[
+                styles.floatingDock,
+                isMobileWeb && styles.floatingDockWebMobile,
+              ]}
+            >
+              {dockTabs.map((tab) => {
+                const active = activeTab === tab.key;
+                if (isMobileWeb) {
+                  return (
+                    <Pressable
+                      key={tab.key}
+                      onPress={() => scrollToSection(tab.key)}
+                      hitSlop={4}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: active }}
+                      style={styles.dockItemWebMobile}
+                    >
+                      <View
+                        style={[
+                          styles.dockIconWrapWebMobile,
+                          active && styles.dockIconWrapActiveWebMobile,
+                        ]}
+                      >
+                        <Ionicons
+                          name={tab.icon}
+                          size={19}
+                          color={active ? COLORS.accentInk : COLORS.muted}
+                        />
+                        {tab.badge > 0 && (
+                          <View style={styles.dockBadgeWebMobile}>
+                            <Text style={styles.dockBadgeTextWebMobile}>
+                              {tab.badge > 99 ? "99+" : tab.badge}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.dockTextWebMobile,
+                          active && styles.dockTextActiveWebMobile,
+                        ]}
+                      >
+                        {tab.label}
+                      </Text>
+                    </Pressable>
+                  );
+                }
+
+                return (
+                  <Pressable
+                    key={tab.key}
+                    onPress={() => scrollToSection(tab.key)}
+                    hitSlop={4}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    style={[styles.dockItem, active && styles.dockItemActive]}
                   >
-                    {tab.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+                    <Ionicons
+                      name={tab.icon}
+                      size={16}
+                      color={active ? COLORS.accentInk : COLORS.muted}
+                    />
+                    <Text
+                      style={[
+                        styles.dockText,
+                        active && styles.dockTextActive,
+                      ]}
+                    >
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
-        </View>
-      )}
+        );
+      })()}
 
       <ManualBillModal
         visible={showManualModal}
@@ -4912,6 +4972,73 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.body,
   },
   dockTextActive: { color: COLORS.accentInk, fontWeight: "700" },
+  dockContainerWebMobile: {
+    bottom: 8,
+    paddingHorizontal: 8,
+    paddingBottom: "env(safe-area-inset-bottom)" as unknown as number,
+  },
+  floatingDockWebMobile: {
+    width: "100%",
+    maxWidth: "100%",
+    boxSizing: "border-box" as unknown as undefined,
+    justifyContent: "space-around",
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+    gap: 2,
+    overflow: "hidden",
+  },
+  dockItemWebMobile: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 2,
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+  },
+  dockIconWrapWebMobile: {
+    position: "relative",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  dockIconWrapActiveWebMobile: {
+    backgroundColor: COLORS.accent,
+  },
+  dockBadgeWebMobile: {
+    position: "absolute",
+    top: -3,
+    right: -1,
+    minWidth: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: COLORS.accent,
+    borderWidth: 1,
+    borderColor: COLORS.card,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 3,
+  },
+  dockBadgeTextWebMobile: {
+    color: COLORS.accentInk,
+    fontSize: 8.5,
+    fontWeight: "800",
+    fontFamily: FONTS.mono,
+  },
+  dockTextWebMobile: {
+    color: COLORS.muted,
+    fontSize: 10.5,
+    fontWeight: "600",
+    fontFamily: FONTS.body,
+    textAlign: "center",
+  },
+  dockTextActiveWebMobile: {
+    color: COLORS.accent,
+    fontWeight: "700",
+  },
 
   // Reliability & UX Banners
   offlineBanner: {
