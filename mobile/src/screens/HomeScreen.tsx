@@ -662,6 +662,47 @@ export function HomeScreen({
     }
   }
 
+  function formatWebMicError(code: string): string {
+    const norm = (code || "unknown").trim();
+    const lower = norm.toLowerCase();
+    if (
+      lower === "not-allowed" ||
+      lower === "service-not-allowed" ||
+      lower === "notallowederror" ||
+      lower === "permissiondeniederror"
+    ) {
+      return `Mic blocked in browser. Tap the lock/sliders icon in the address bar -> Permissions -> Microphone -> Allow, then tap again. (${norm})`;
+    }
+    if (
+      lower === "audio-capture" ||
+      lower === "notfounderror" ||
+      lower === "devicesnotfounderror"
+    ) {
+      return `No microphone detected on this device. (${norm})`;
+    }
+    if (lower === "no-speech") {
+      return `Didn't catch that. Tap to speak again. (${norm})`;
+    }
+    return `Could not hear clearly. Try again or type below. (${norm})`;
+  }
+
+  function logBrowserMicPermissionState(context: string, errCode: string) {
+    if (typeof navigator === "undefined" || !navigator.permissions?.query) {
+      console.warn(`[VOICE:${context}] Speech error:`, errCode);
+      return;
+    }
+    void navigator.permissions
+      .query({ name: "microphone" as PermissionName })
+      .then((status) => {
+        console.warn(
+          `[VOICE:${context}] Speech error: ${errCode}, permission=${status.state}`,
+        );
+      })
+      .catch(() => {
+        console.warn(`[VOICE:${context}] Speech error:`, errCode);
+      });
+  }
+
   async function stopAskVoice(autoSubmit = true) {
     if (askSilenceTimerRef.current) {
       clearTimeout(askSilenceTimerRef.current);
@@ -782,10 +823,20 @@ export function HomeScreen({
       return;
     }
 
+    if (askRecognitionRef.current) {
+      try {
+        (askRecognitionRef.current as { abort?: () => void; stop: () => void }).abort?.();
+        askRecognitionRef.current.stop();
+      } catch {
+        // Ignore cleanup error
+      }
+      askRecognitionRef.current = null;
+    }
+
     try {
       const recognition = new SpeechCtor();
       recognition.lang = selectedLanguage;
-      recognition.continuous = true;
+      recognition.continuous = false;
       recognition.interimResults = true;
       let latestTranscript = "";
 
@@ -818,12 +869,9 @@ export function HomeScreen({
       };
       recognition.onerror = (event) => {
         if (event.error === "aborted") return;
+        logBrowserMicPermissionState("ASK", event.error);
         void stopAskVoice(false);
-        setVoiceError(
-          event.error === "not-allowed"
-            ? "Microphone permission denied."
-            : "Could not hear clearly. Please try again.",
-        );
+        setVoiceError(formatWebMicError(event.error));
       };
       recognition.onend = () => {
         if (askSilenceTimerRef.current) {
@@ -838,9 +886,11 @@ export function HomeScreen({
       setIsListeningAsk(true);
       recognition.start();
       scheduleAutoSubmit(8000);
-    } catch {
+    } catch (err) {
+      const code = err instanceof Error ? err.name || err.message : "start-failed";
+      logBrowserMicPermissionState("ASK", code);
       void stopAskVoice(false);
-      setVoiceError("Could not start microphone.");
+      setVoiceError(formatWebMicError(code));
     }
   }
 
@@ -1038,6 +1088,7 @@ export function HomeScreen({
       };
       recognition.onerror = (event) => {
         if (event.error === "aborted") return;
+        logBrowserMicPermissionState("EXPENSE", event.error);
         if (silenceTimerRef.current) {
           clearTimeout(silenceTimerRef.current);
           silenceTimerRef.current = null;
@@ -1046,13 +1097,7 @@ export function HomeScreen({
         recognitionRef.current = null;
         isListeningVoiceRef.current = false;
         setIsListeningVoice(false);
-        setVoiceStatusMsg(
-          event.error === "not-allowed"
-            ? "Microphone permission denied. Allow mic access or type below."
-            : event.error === "no-speech"
-              ? "No speech heard. Tap Start again or type your expense below."
-              : "Could not hear clearly. Try again or edit the text below.",
-        );
+        setVoiceStatusMsg(formatWebMicError(event.error));
       };
       recognition.onend = () => {
         if (silenceTimerRef.current) {
@@ -1075,12 +1120,14 @@ export function HomeScreen({
       recognition.start();
       // Give up to 8s to start speaking
       scheduleAutoStop(8000);
-    } catch {
+    } catch (err) {
+      const code = err instanceof Error ? err.name || err.message : "start-failed";
+      logBrowserMicPermissionState("EXPENSE", code);
       latestWebTranscriptRef.current = "";
       recognitionRef.current = null;
       isListeningVoiceRef.current = false;
       setIsListeningVoice(false);
-      setVoiceStatusMsg("Could not start microphone. You can type below.");
+      setVoiceStatusMsg(formatWebMicError(code));
     }
   }
 
